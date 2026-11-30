@@ -44,30 +44,32 @@ pub fn main() !void {
     }, window);
     defer rhi.Vulkan.deinit(ctx);
 
-    // const swapchain = try ctx.createSwapchain(.{ .window = window });
-    // defer ctx.destroySwapchain(swapchain);
+    const swapchain = try ctx.createSwapchain(.{ .window = window });
+    defer ctx.destroySwapchain(swapchain);
 
-    // const vertex_shader = try ctx.createShader(.{
-    //     .stage = .vertex,
-    //     .src = &shader_vertex_spv,
-    // });
-    // defer ctx.destroyShader(vertex_shader);
-    // const fragment_shader = try ctx.createShader(.{
-    //     .stage = .fragment,
-    //     .src = &shader_fragment_spv,
-    // });
-    // defer ctx.destroyShader(fragment_shader);
+    // _ = try ctx.acquireSwapchain(swapchain, 200_000_000);
 
-    // const pipeline = try ctx.createGraphicsPipeline(.{
-    //     .vertex_shader = vertex_shader,
-    //     .fragment_shader = fragment_shader,
-    //     .color_attachments = &.{.{
-    //         .format = .r8g8b8a8_srgb,
-    //     }},
-    //     .depth_attachment_format = null,
-    //     .stencil_attachment_format = null,
-    // });
-    // defer ctx.destroyGraphicsPipeline(pipeline);
+    const vertex_shader = try ctx.createShader(.{
+        .stage = .vertex,
+        .src = std.mem.bytesAsSlice(u32, &shader_vertex_spv),
+    });
+    defer ctx.destroyShader(vertex_shader);
+    const fragment_shader = try ctx.createShader(.{
+        .stage = .fragment,
+        .src = std.mem.bytesAsSlice(u32, &shader_fragment_spv),
+    });
+    defer ctx.destroyShader(fragment_shader);
+
+    const pipeline = try ctx.createGraphicsPipeline(.{
+        .vertex_shader = vertex_shader,
+        .fragment_shader = fragment_shader,
+        .color_attachments = &.{.{
+            .format = .r8g8b8a8_srgb,
+        }},
+        .depth_attachment_format = null,
+        .stencil_attachment_format = null,
+    });
+    defer ctx.destroyGraphicsPipeline(pipeline);
 
     // const color_target = try ctx.createTexture(.{
     //     .usage = .{

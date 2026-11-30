@@ -117,7 +117,7 @@ pub const Sampler = struct {
 
 pub const ShaderCreateInfo = struct {
     stage: Stage,
-    src: []const u8,
+    src: []const u32,
     name: [:0]const u8 = &.{},
 };
 
@@ -176,7 +176,7 @@ pub const Swapchain = struct {
         name: [:0]const u8,
         present_mode: PresentMode,
         composition: Composition,
-        size: [3]u32,
+        size: [2]u32,
     },
 };
 pub const MultisampleState = struct {
@@ -541,13 +541,14 @@ pub const Context = struct {
         OutOfMemory,
         OutOfDeviceMemory,
         Unsupported,
+        Invalid,
         Timeout,
         DeviceLost,
         Unknown,
     };
 
     pub const VTable = struct {
-        createSwapchain: *const fn (*anyopaque, SwapchainCreateInfo, ?*const Swapchain) Error!*const Swapchain,
+        createSwapchain: *const fn (*anyopaque, SwapchainCreateInfo) Error!*const Swapchain,
         destroySwapchain: *const fn (*anyopaque, *const Swapchain) void,
         acquireSwapchain: *const fn (*anyopaque, *const Swapchain, u64) Error!bool,
 
@@ -582,8 +583,8 @@ pub const Context = struct {
         // textureSupported
     };
 
-    pub fn createSwapchain(ctx: Context, create_info: SwapchainCreateInfo, recreate: ?*const Swapchain) Error!*const Swapchain {
-        return ctx.vtable.createSwapchain(ctx.ptr, create_info, recreate);
+    pub fn createSwapchain(ctx: Context, create_info: SwapchainCreateInfo) Error!*const Swapchain {
+        return ctx.vtable.createSwapchain(ctx.ptr, create_info);
     }
     pub fn destroySwapchain(ctx: Context, swapchain: *const Swapchain) void {
         ctx.vtable.destroySwapchain(ctx.ptr, swapchain);

@@ -98,15 +98,15 @@ const vtable: rhi.Context.VTable = .{
     .createBuffer = undefined,
     .createTexture = undefined,
     .createSampler = undefined,
-    .createShader = undefined,
-    .createGraphicsPipeline = undefined,
+    .createShader = createShader,
+    .createGraphicsPipeline = createGraphicsPipeline,
     .createComputePipeline = undefined,
     .destroyBuffer = undefined,
     .destroyGroup = undefined,
     .destroyTexture = undefined,
     .destroySampler = undefined,
-    .destroyShader = undefined,
-    .destroyGraphicsPipeline = undefined,
+    .destroyShader = destroyShader,
+    .destroyGraphicsPipeline = queueDestroyGraphicsPipeline,
     .destroyComputePipeline = undefined,
     .stagingAllocator = undefined,
     .invalidate = undefined,
@@ -164,6 +164,17 @@ const Swapchain = struct {
     release_semaphores: []vk.Semaphore,
     image_index: ?u32,
     acquire_semaphore: vk.Semaphore,
+    must_recreate: bool,
+};
+
+const Shader = struct {
+    public: rhi.Shader,
+    module: vk.ShaderModule,
+};
+
+const GraphicsPipeline = struct {
+    public: rhi.GraphicsPipeline,
+    pipeline: vk.Pipeline,
 };
 
 const CommandPool = struct {
@@ -194,11 +205,25 @@ pipeline_layout: vk.PipelineLayout,
 descriptor_pool: vk.DescriptorPool,
 descriptor_set: vk.DescriptorSet,
 
-graphics_command_depot: Depot(CommandPool),
-present_command_depot: Depot(CommandPool),
+graphics_command_pool_depot: Depot(CommandPool),
+present_command_pool_depot: Depot(CommandPool),
 acquire_semaphore_depot: Depot(vk.Semaphore),
 
 group_pool: std.heap.MemoryPool(Group),
+swapchain_pool: std.heap.MemoryPool(Swapchain),
+shader_pool: std.heap.MemoryPool(Shader),
+graphics_pipeline_pool: std.heap.MemoryPool(GraphicsPipeline),
+
+deferred_destruction_queue: std.ArrayList(struct {
+    object: union(enum) {
+        graphics_pipeline: *GraphicsPipeline,
+    },
+    /// semaphore_value should be the value when the final use is done
+    graphics_semaphore_value: u64,
+    present_semaphore_value: u64,
+}),
+deferred_destruction_counter: u32,
+
 buffer_allocator: BufferAllocator,
 texture_allocator: TextureAllocator,
 upload_allocator: StagingAllocator,
@@ -236,6 +261,13 @@ pub fn init(
     ctx.acquire_semaphore_depot = .init(gpa);
 
     ctx.group_pool = .empty;
+    ctx.swapchain_pool = .empty;
+    ctx.shader_pool = .empty;
+    ctx.graphics_pipeline_pool = .empty;
+
+    ctx.deferred_destruction_queue = .empty;
+    ctx.deferred_destruction_counter = 0;
+
     ctx.buffer_allocator = try .init(ctx);
     errdefer ctx.buffer_allocator.deinit();
     ctx.texture_allocator = try .init(ctx);
@@ -252,20 +284,46 @@ pub fn init(
 }
 
 pub fn deinit(rhi_ctx: rhi.Context) void {
+    // TODO think about best way of handling errors during cleanup
+    // i think just leaking is the most sensible
+
     const ctx: *Context = @ptrCast(@alignCast(rhi_ctx.ptr));
 
     ctx.device.deviceWaitIdle() catch |e| {
         log.warn("Failed deviceWaitIdle in deinit: {}", .{e});
+        return; // leak memory and vulkan resources and let the OS deal with it
     };
 
-    ctx.graphics_command_depot.deinit();
-    ctx.present_command_depot.deinit();
+    for (ctx.graphics_command_pool_depot.data.items) |item| {
+        ctx.device.freeCommandBuffers(item.data.pool, &.{item.data.buffer});
+        ctx.device.destroyCommandPool(item.data.pool, null);
+    }
+    ctx.graphics_command_pool_depot.deinit();
+    for (ctx.present_command_pool_depot.data.items) |item| {
+        ctx.device.freeCommandBuffers(item.data.pool, &.{item.data.buffer});
+        ctx.device.destroyCommandPool(item.data.pool, null);
+    }
+    ctx.present_command_pool_depot.deinit();
+    for (ctx.acquire_semaphore_depot.data.items) |item| {
+        ctx.device.destroySemaphore(item.data, null);
+    }
     ctx.acquire_semaphore_depot.deinit();
 
     ctx.download_allocator.deinit();
     ctx.upload_allocator.deinit();
     ctx.texture_allocator.deinit();
     ctx.buffer_allocator.deinit();
+
+    ctx.sweep() catch |e| {
+        log.warn("Failed sweep in deinit: {}", .{e});
+        return;
+    };
+    std.debug.assert(ctx.deferred_destruction_queue.items.len == 0);
+    ctx.deferred_destruction_queue.deinit(ctx.gpa);
+
+    ctx.graphics_pipeline_pool.deinit(ctx.gpa);
+    ctx.shader_pool.deinit(ctx.gpa);
+    ctx.swapchain_pool.deinit(ctx.gpa);
     ctx.group_pool.deinit(ctx.gpa);
 
     ctx.deinitPipelineLayout();
@@ -290,7 +348,7 @@ fn createSwapchain(
             .name = create_info.name,
             .composition = .sdr,
             .present_mode = .fifo,
-            .size = .{ 0, 0, 0 },
+            .size = .{ 0, 0 },
         } },
         .acquired = false,
         .surface = surface,
@@ -301,6 +359,7 @@ fn createSwapchain(
         .release_semaphores = &.{},
         .image_index = null,
         .acquire_semaphore = .null,
+        .must_recreate = true,
     };
 
     return &swapchain.public;
@@ -315,6 +374,7 @@ fn destroySwapchain(ptr: *anyopaque, rhi_swapchain: *const rhi.Swapchain) void {
     // needs idle to make sure it's not in use since we can't wait on present
     ctx.device.deviceWaitIdle() catch |e| {
         log.warn("Failed deviceWaitIdle in destroySwapchain: {}", .{e});
+        return; // cleanup will be difficult in this case, just leak the memory for now (FIXME?)
     };
 
     if (swapchain.swapchain != .null) {
@@ -345,15 +405,20 @@ fn acquireSwapchain(
 
     std.debug.assert(!swapchain.acquired);
 
-    if (swapchain.swapchain == .null) {
-        try ctx.recreateSwapchain(swapchain);
+    if (swapchain.must_recreate or swapchain.swapchain == .null) {
+        ctx.recreateSwapchain(swapchain) catch |e| {
+            if (e == error.Minimized) return false;
+            return asContextError(e);
+        };
     }
 
     const acquire_semaphore = ctx.acquire_semaphore_depot.pop(
-        try ctx.device.getSemaphoreCounterValue(ctx.queues.get(.present).semaphore),
+        ctx.device.getSemaphoreCounterValue(ctx.present_queue.semaphore) catch |e| {
+            return asContextError(e);
+        },
     ) orelse
         ctx.device.createSemaphore(&.{}, null) catch return false;
-    // FIXME if we return early, this needs to be pushed
+    // NOTE the acquire semaphore is returned to the depot if we fail to acquire
 
     const result = ctx.device.acquireNextImageKHR(
         swapchain.swapchain,
@@ -365,23 +430,459 @@ fn acquireSwapchain(
             .result = .error_out_of_date_khr,
             .image_index = undefined,
         },
-        else => return e,
+        else => {
+            try ctx.acquire_semaphore_depot.push(acquire_semaphore, 0);
+            return asContextError(e);
+        },
     };
     switch (result.result) {
-        .success => {
+        .suboptimal_khr, .error_out_of_date_khr => swapchain.must_recreate = true,
+        else => {},
+    }
+    switch (result.result) {
+        .success, .suboptimal_khr => {
             swapchain.acquired = true;
             swapchain.image_index = result.image_index;
             swapchain.acquire_semaphore = acquire_semaphore;
         },
         .timeout => {},
         .not_ready => {},
-        .suboptimal_khr, .error_out_of_date_khr => {
-            try ctx.recreateSwapchain(swapchain);
+        .error_out_of_date_khr => {
+            try ctx.acquire_semaphore_depot.push(acquire_semaphore, 0);
         },
         else => unreachable,
     }
 
     return swapchain.acquired;
+}
+
+fn recreateSwapchain(ctx: *Context, swapchain: *Swapchain) !void {
+    try ctx.device.deviceWaitIdle();
+
+    var arena_impl = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer _ = arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const capabilities = try ctx.instance.getPhysicalDeviceSurfaceCapabilitiesKHR(
+        ctx.physical_device,
+        swapchain.surface,
+    );
+    const formats = try ctx.instance.getPhysicalDeviceSurfaceFormatsAllocKHR(
+        ctx.physical_device,
+        swapchain.surface,
+        arena,
+    );
+    const present_modes = try ctx.instance.getPhysicalDeviceSurfacePresentModesAllocKHR(
+        ctx.physical_device,
+        swapchain.surface,
+        arena,
+    );
+
+    log.debug("(re)creating swapchain", .{});
+    const format = pickSwapchainFormat(.sdr, formats) orelse formats[0];
+    log.debug("- format:       {} {}", .{ format.format, format.color_space });
+    const present_mode = pickSwapchainPresentMode(.fifo, present_modes) orelse .fifo_khr;
+    log.debug("- present_mode: {}", .{present_mode});
+    const extent = try getSwapchainExtent(ctx.platform, capabilities, swapchain.window);
+    log.debug("- extent:       {}", .{extent});
+    const count = getSwapchainImageCount(capabilities);
+    log.debug("- image count:  {}", .{count});
+
+    swapchain.public.info.size = .{ extent.width, extent.height };
+    const old_swapchain = swapchain.swapchain;
+
+    var create_info = vk.SwapchainCreateInfoKHR{
+        .surface = swapchain.surface,
+        .min_image_count = count,
+        .image_format = format.format,
+        .image_color_space = format.color_space,
+        .image_extent = extent,
+        .image_array_layers = 1,
+        .image_usage = .{
+            .color_attachment = true,
+            .transfer_dst = capabilities.supported_usage_flags.transfer_dst,
+        },
+        .image_sharing_mode = if (ctx.queue_family_indices.len == 1) .exclusive else .concurrent,
+        .p_queue_family_indices = @ptrCast(ctx.queue_family_indices),
+        .queue_family_index_count = @intCast(ctx.queue_family_indices.len),
+        .pre_transform = capabilities.current_transform,
+        .composite_alpha = .{ .opaque_khr = true },
+        .present_mode = present_mode,
+        .clipped = .true,
+        .old_swapchain = old_swapchain,
+    };
+    swapchain.swapchain = try ctx.device.createSwapchainKHR(
+        &create_info,
+        null,
+    );
+    errdefer ctx.device.destroySwapchainKHR(swapchain.swapchain, null);
+
+    if (old_swapchain != .null) {
+        for (0..swapchain.images.len) |i| {
+            ctx.device.destroySemaphore(swapchain.release_semaphores[i], null);
+            ctx.device.destroyImageView(swapchain.views[i], null);
+        }
+        ctx.device.destroySwapchainKHR(old_swapchain, null);
+        ctx.gpa.free(swapchain.release_semaphores);
+        ctx.gpa.free(swapchain.views);
+        ctx.gpa.free(swapchain.images);
+    }
+
+    swapchain.images = try ctx.device.getSwapchainImagesAllocKHR(
+        swapchain.swapchain,
+        ctx.gpa,
+    );
+    errdefer ctx.gpa.free(swapchain.images);
+    std.debug.assert(swapchain.images.len == count);
+
+    swapchain.views = try ctx.gpa.alloc(vk.ImageView, count);
+    errdefer ctx.gpa.free(swapchain.views);
+    for (swapchain.images, 0..) |image, i| {
+        const view_create_info = vk.ImageViewCreateInfo{
+            .image = image,
+            .view_type = .@"2d",
+            .format = format.format,
+            .components = .{ .r = .identity, .g = .identity, .b = .identity, .a = .identity },
+            .subresource_range = .{
+                .aspect_mask = .{ .color = true },
+                .base_mip_level = 0,
+                .level_count = 1,
+                .base_array_layer = 0,
+                .layer_count = 1,
+            },
+        };
+        swapchain.views[i] = ctx.device.createImageView(&view_create_info, null) catch |e| {
+            // cleanup pattern
+            var j = i;
+            while (j > 0) : (j -= 1) ctx.device.destroyImageView(swapchain.views[j - 1], null);
+            return e;
+        };
+    }
+
+    swapchain.release_semaphores = try ctx.gpa.alloc(vk.Semaphore, count);
+    errdefer ctx.gpa.free(swapchain.release_semaphores);
+    for (0..count) |i| {
+        swapchain.release_semaphores[i] = ctx.device.createSemaphore(&.{}, null) catch |e| {
+            var j = i;
+            while (j > 0) : (j -= 1) ctx.device.destroySemaphore(swapchain.release_semaphores[j - 1], null);
+            return e;
+        };
+    }
+
+    // TODO recreate the graphics pipeline (if null or the format is changed)
+}
+
+fn pickSwapchainFormat(
+    swapchain_composition: rhi.Composition,
+    available_formats: []vk.SurfaceFormatKHR,
+) ?vk.SurfaceFormatKHR {
+    std.debug.assert(available_formats.len > 0);
+
+    const requested_formats: []const vk.SurfaceFormatKHR = switch (swapchain_composition) {
+        .sdr => &.{
+            .{ .format = .b8g8r8a8_srgb, .color_space = .srgb_nonlinear_khr },
+            .{ .format = .r8g8b8a8_srgb, .color_space = .srgb_nonlinear_khr },
+        },
+    };
+
+    for (requested_formats) |req| {
+        for (available_formats) |ava| {
+            if (std.meta.eql(req, ava)) return req;
+        }
+    }
+
+    log.warn("None of the requested swapchain surface formats were found", .{});
+    return null;
+}
+
+fn pickSwapchainPresentMode(
+    present_mode: rhi.PresentMode,
+    available_modes: []vk.PresentModeKHR,
+) ?vk.PresentModeKHR {
+    const requested_mode: vk.PresentModeKHR = switch (present_mode) {
+        .fifo => .fifo_khr,
+        .mailbox => .mailbox_khr,
+    };
+
+    for (available_modes) |ava| {
+        if (requested_mode == ava) return requested_mode;
+    }
+    return null;
+}
+
+fn getSwapchainExtent(
+    platform: Platform,
+    capabilities: vk.SurfaceCapabilitiesKHR,
+    window: rhi.Window,
+) !vk.Extent2D {
+    if (capabilities.current_extent.width != 0xFFFFFFFF and
+        capabilities.current_extent.height != 0xFFFFFFFF)
+    {
+        return capabilities.current_extent;
+    }
+    var extent = try platform.getFramebufferSize(window);
+    if (extent.width == 0 and extent.height == 0) return error.Minimized;
+    extent.width = std.math.clamp(
+        extent.width,
+        capabilities.min_image_extent.width,
+        capabilities.max_image_extent.width,
+    );
+    extent.height = std.math.clamp(
+        extent.height,
+        capabilities.min_image_extent.height,
+        capabilities.max_image_extent.height,
+    );
+    return extent;
+}
+
+fn getSwapchainImageCount(capabilities: vk.SurfaceCapabilitiesKHR) u32 {
+    var count = @max(capabilities.min_image_count, 2); // avoid having any extras, minimize delays
+    if (capabilities.max_image_count > 0) count = @min(count, capabilities.max_image_count);
+    return count;
+}
+
+fn createShader(
+    ptr: *anyopaque,
+    create_info: rhi.ShaderCreateInfo,
+) rhi.Context.Error!*const rhi.Shader {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    std.debug.assert(@intFromPtr(create_info.src.ptr) % 4 == 0); // SPIR-V alignment requirement
+    const shader = try ctx.shader_pool.create(ctx.gpa);
+    errdefer ctx.shader_pool.destroy(shader);
+    shader.* = .{
+        .public = .{
+            .info = .{
+                .stage = create_info.stage,
+                .name = create_info.name,
+            },
+        },
+        .module = ctx.device.createShaderModule(&.{
+            .code_size = @sizeOf(u32) * create_info.src.len,
+            .p_code = @ptrCast(@alignCast(create_info.src.ptr)),
+        }, null) catch |e| return asContextError(e),
+    };
+    return &shader.public;
+}
+
+fn destroyShader(
+    ptr: *anyopaque,
+    rhi_shader: *const rhi.Shader,
+) void {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    const shader: *Shader = @alignCast(@constCast(@fieldParentPtr("public", rhi_shader)));
+    ctx.device.destroyShaderModule(shader.module, null);
+    ctx.shader_pool.destroy(shader);
+}
+
+fn createGraphicsPipeline(
+    ptr: *anyopaque,
+    create_info: rhi.GraphicsPipelineCreateInfo,
+) rhi.Context.Error!*const rhi.GraphicsPipeline {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    const pipeline = try ctx.graphics_pipeline_pool.create(ctx.gpa);
+    errdefer ctx.graphics_pipeline_pool.destroy(pipeline);
+
+    // TODO handle fragment-shader-free pipelines
+    std.debug.assert(create_info.fragment_shader != null);
+
+    const vertex_shader: *Shader = @alignCast(@constCast(
+        @fieldParentPtr("public", create_info.vertex_shader),
+    ));
+    const fragment_shader: *Shader = @alignCast(@constCast(
+        @fieldParentPtr("public", create_info.fragment_shader.?),
+    ));
+    const shader_stages = [_]vk.PipelineShaderStageCreateInfo{ .{
+        .stage = vulkanStage(vertex_shader.public.info.stage),
+        .module = vertex_shader.module,
+        .p_name = "main",
+    }, .{
+        .stage = vulkanStage(fragment_shader.public.info.stage),
+        .module = fragment_shader.module,
+        .p_name = "main",
+    } };
+
+    const dynamic_states = [_]vk.DynamicState{
+        .viewport,
+        .scissor,
+        .depth_bias,
+        .blend_constants,
+        .stencil_compare_mask,
+        .stencil_write_mask,
+        .stencil_reference,
+        .cull_mode,
+        .front_face,
+        .primitive_topology,
+        .depth_test_enable,
+        .depth_write_enable,
+        .depth_compare_op,
+        .depth_bounds_test_enable,
+        .stencil_test_enable,
+        .stencil_op,
+        .depth_bias_enable,
+        .primitive_restart_enable,
+    };
+
+    var arena_impl: std.heap.ArenaAllocator = .init(ctx.gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const color_attachment_formats = try arena.alloc(
+        vk.Format,
+        create_info.color_attachments.len,
+    );
+    const color_blend_attachments = try arena.alloc(
+        vk.PipelineColorBlendAttachmentState,
+        create_info.color_attachments.len,
+    );
+    for (create_info.color_attachments, 0..) |color_attachment, i| {
+        color_attachment_formats[i] = vulkanFormat(color_attachment.format);
+        var cba = std.mem.zeroes(vk.PipelineColorBlendAttachmentState);
+        cba.color_write_mask = vulkanColorWriteMask(color_attachment.color_write_mask);
+        if (color_attachment.blend_state) |blend_state| {
+            cba.blend_enable = .true;
+            cba.src_color_blend_factor = vulkanBlendFactor(blend_state.src_color_blend_factor);
+            cba.dst_color_blend_factor = vulkanBlendFactor(blend_state.dst_color_blend_factor);
+            cba.color_blend_op = vulkanBlendOp(blend_state.color_blend_op);
+            cba.src_alpha_blend_factor = vulkanBlendFactor(blend_state.src_alpha_blend_factor);
+            cba.dst_alpha_blend_factor = vulkanBlendFactor(blend_state.dst_alpha_blend_factor);
+            cba.alpha_blend_op = vulkanBlendOp(blend_state.alpha_blend_op);
+        }
+        color_blend_attachments[i] = cba;
+    }
+
+    const dynamic_rendering: vk.PipelineRenderingCreateInfo = .{
+        .color_attachment_count = @intCast(color_attachment_formats.len),
+        .p_color_attachment_formats = if (color_attachment_formats.len > 0) @ptrCast(&color_attachment_formats[0]) else null,
+        .depth_attachment_format = if (create_info.depth_attachment_format) |format| vulkanFormat(format) else .undefined,
+        .stencil_attachment_format = if (create_info.stencil_attachment_format) |format| vulkanFormat(format) else .undefined,
+        .view_mask = 0, // multiview is not supported
+    };
+
+    const pipeline_create_info: vk.GraphicsPipelineCreateInfo = .{
+        .stage_count = @intCast(shader_stages.len),
+        .p_stages = @ptrCast(&shader_stages[0]),
+        .p_vertex_input_state = &.{}, // not supported
+        .p_input_assembly_state = &.{
+            .topology = .triangle_list,
+            .primitive_restart_enable = .false,
+        },
+        .p_viewport_state = &.{
+            .viewport_count = 1, // multiple viewports are not supported
+            .scissor_count = 1, // multiple viewports are not supported
+        },
+        .p_rasterization_state = &.{
+            .depth_clamp_enable = .false, // depth clamp not supported
+            .rasterizer_discard_enable = .false,
+            .polygon_mode = vulkanPolygonMode(create_info.polygon_mode),
+            .line_width = 1.0,
+            .cull_mode = .{ .back = true },
+            .front_face = .counter_clockwise,
+            .depth_bias_enable = .false,
+            .depth_bias_constant_factor = 0.0,
+            .depth_bias_clamp = 0.0,
+            .depth_bias_slope_factor = 0.0,
+        },
+        .p_multisample_state = &.{
+            .rasterization_samples = vulkanSampleCount(create_info.multisample.sample_count),
+            .sample_shading_enable = .false, // sample shading not supported
+            .min_sample_shading = 1.0, // sample shading not supported
+            .p_sample_mask = null, // sample mask not supported
+            .alpha_to_coverage_enable = if (create_info.multisample.enable_alpha_to_coverage) .true else .false,
+            .alpha_to_one_enable = .false, // alpha to one not supported
+        },
+        .p_depth_stencil_state = &.{
+            .depth_test_enable = .false,
+            .depth_write_enable = .false,
+            .depth_compare_op = .never,
+            .depth_bounds_test_enable = .false, // depth boudns not supported
+            .stencil_test_enable = .false,
+            .front = std.mem.zeroes(vk.StencilOpState),
+            .back = std.mem.zeroes(vk.StencilOpState),
+            .min_depth_bounds = 0.0, // depth boudns not supported
+            .max_depth_bounds = 0.0, // depth boudns not supported
+        },
+        .p_color_blend_state = &.{
+            .logic_op_enable = .false, // logic op is not supported
+            .logic_op = .clear, // logic op is not supported
+            .attachment_count = @intCast(color_blend_attachments.len),
+            .p_attachments = if (color_blend_attachments.len > 0) @ptrCast(&color_blend_attachments[0]) else null,
+            .blend_constants = @splat(1.0),
+        },
+        .p_dynamic_state = &.{
+            .dynamic_state_count = @intCast(dynamic_states.len),
+            .p_dynamic_states = &dynamic_states,
+        },
+        .layout = ctx.pipeline_layout,
+        .render_pass = .null, // dynamic rendering
+        .subpass = 0,
+        .base_pipeline_handle = .null,
+        .base_pipeline_index = -1,
+        .p_next = &dynamic_rendering,
+    };
+
+    var pipelines: [1]vk.Pipeline = undefined;
+    _ = ctx.device.createGraphicsPipelines(
+        .null,
+        &.{pipeline_create_info},
+        null,
+        &pipelines,
+    ) catch |e| return asContextError(e);
+
+    pipeline.* = .{
+        .public = .{
+            .info = .{
+                .fragment_shader = create_info.fragment_shader != null,
+                .polygon_mode = create_info.polygon_mode,
+                .multisample = create_info.multisample,
+                .color_attachments = create_info.color_attachments,
+                .depth_attachment_format = create_info.depth_attachment_format,
+                .stencil_attachment_format = create_info.stencil_attachment_format,
+                .name = create_info.name,
+            },
+        },
+        .pipeline = pipelines[0],
+    };
+
+    ctx.deferred_destruction_counter += 1;
+    try ctx.deferred_destruction_queue.ensureUnusedCapacity(
+        ctx.gpa,
+        ctx.deferred_destruction_counter,
+    );
+
+    return &pipeline.public;
+}
+
+fn queueDestroyGraphicsPipeline(ptr: *anyopaque, rhi_pipeline: *const rhi.GraphicsPipeline) void {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    const pipeline: *GraphicsPipeline = @alignCast(@constCast(
+        @fieldParentPtr("public", rhi_pipeline),
+    ));
+    ctx.deferred_destruction_queue.appendAssumeCapacity(.{
+        .object = .{ .graphics_pipeline = pipeline },
+        .graphics_semaphore_value = ctx.graphics_queue.value,
+        .present_semaphore_value = ctx.present_queue.value,
+    });
+    ctx.deferred_destruction_counter -= 1;
+}
+
+fn sweep(ctx: *Context) !void {
+    var i = ctx.deferred_destruction_queue.items.len;
+    const gsv = try ctx.device.getSemaphoreCounterValue(ctx.graphics_queue.semaphore);
+    const psv = try ctx.device.getSemaphoreCounterValue(ctx.present_queue.semaphore);
+    while (i > 0) {
+        i -= 1;
+        const item = ctx.deferred_destruction_queue.items[i];
+        if (gsv < item.graphics_semaphore_value) continue;
+        if (psv < item.present_semaphore_value) continue;
+
+        switch (item.object) {
+            .graphics_pipeline => |pipeline| {
+                ctx.device.destroyPipeline(pipeline.pipeline, null);
+                ctx.graphics_pipeline_pool.destroy(pipeline);
+            },
+        }
+        _ = ctx.deferred_destruction_queue.swapRemove(i);
+    }
 }
 
 fn initInstance(
@@ -1824,5 +2325,129 @@ fn vulkanSampleCount(sample_count: rhi.SampleCount) vk.SampleCountFlags {
         .@"4" = sample_count == .count_4,
         .@"8" = sample_count == .count_8,
         .@"16" = sample_count == .count_16,
+    };
+}
+
+fn vulkanStage(stage: rhi.Stage) vk.ShaderStageFlags {
+    return switch (stage) {
+        .vertex => .{ .vertex = true },
+        .fragment => .{ .fragment = true },
+        .compute => .{ .compute = true },
+    };
+}
+
+fn vulkanColorWriteMask(mask: rhi.ColorWriteMask) vk.ColorComponentFlags {
+    return .{
+        .r = mask.r,
+        .g = mask.g,
+        .b = mask.b,
+        .a = mask.a,
+    };
+}
+
+fn vulkanBlendFactor(blend_factor: rhi.BlendFactor) vk.BlendFactor {
+    return switch (blend_factor) {
+        .zero => .zero,
+        .one => .one,
+        .src_color => .src_color,
+        .one_minus_src_color => .one_minus_src_color,
+        .dst_color => .dst_color,
+        .one_minus_dst_color => .one_minus_dst_color,
+        .src_alpha => .src_alpha,
+        .one_minus_src_alpha => .one_minus_src_alpha,
+        .dst_alpha => .dst_alpha,
+        .one_minus_dst_alpha => .one_minus_dst_alpha,
+        .constant_color => .constant_color,
+        .one_minus_constant_color => .one_minus_constant_color,
+        .constant_alpha => .constant_alpha,
+        .one_minus_constant_alpha => .one_minus_constant_alpha,
+        .src_alpha_saturate => .src_alpha_saturate,
+    };
+}
+
+fn vulkanBlendOp(blend_op: rhi.BlendOp) vk.BlendOp {
+    return switch (blend_op) {
+        .add => .add,
+        .subtract => .subtract,
+        .reverse_subtract => .reverse_subtract,
+        .min => .min,
+        .max => .max,
+    };
+}
+
+fn vulkanPolygonMode(polygon_mode: rhi.PolygonMode) vk.PolygonMode {
+    return switch (polygon_mode) {
+        .fill => .fill,
+        .line => .line,
+        .point => .point,
+    };
+}
+
+fn vulkanLoadOp(load_op: rhi.LoadOp) vk.AttachmentLoadOp {
+    return switch (load_op) {
+        .load => .load,
+        .clear => .clear,
+        .dont_care => .dont_care,
+    };
+}
+
+fn vulkanStoreOp(store_op: rhi.StoreOp) vk.AttachmentStoreOp {
+    return switch (store_op) {
+        .store => .store,
+        .dont_care => .dont_care,
+        .none => .none,
+    };
+}
+
+fn vulkanClearValue(clear_value: rhi.ClearValue) vk.ClearValue {
+    return switch (clear_value) {
+        .color => |color| switch (color) {
+            .float => |float| .{ .color = .{ .float_32 = float } },
+            .int => |int| .{ .color = .{ .int_32 = int } },
+            .uint => |uint| .{ .color = .{ .uint_32 = uint } },
+        },
+        .depth_stencil => |depth_stencil| .{ .depth_stencil = .{
+            .depth = depth_stencil.depth,
+            .stencil = depth_stencil.stencil,
+        } },
+    };
+}
+
+fn vulkanFilter(filter: rhi.Filter) vk.Filter {
+    return switch (filter) {
+        .linear => .linear,
+        .nearest => .nearest,
+    };
+}
+
+fn vulkanMipmapMode(filter: rhi.Filter) vk.SamplerMipmapMode {
+    return switch (filter) {
+        .linear => .linear,
+        .nearest => .nearest,
+    };
+}
+
+fn vulkanSamplerAddressMode(address_mode: rhi.AddressMode) vk.SamplerAddressMode {
+    return switch (address_mode) {
+        .clamp_to_edge => .clamp_to_edge,
+        .mirrored_repeat => .mirrored_repeat,
+        .repeat => .repeat,
+    };
+}
+
+fn asContextError(e: anyerror) rhi.Context.Error {
+    return switch (e) {
+        error.Platform => error.Platform,
+        error.OutOfHostMemory => error.OutOfMemory,
+        error.OutOfDeviceMemory => error.OutOfDeviceMemory,
+        error.Unknown => error.Unknown,
+        error.DeviceLost => error.DeviceLost,
+        error.SurfaceLostKHR => return error.Platform,
+        error.FullScreenExclusiveModeLostEXT => return error.Platform,
+        error.InvalidShaderNV => return error.Invalid,
+        else => {
+            log.warn("FIXME: {} is unmappedin asContexError", .{e});
+            return error.Unknown;
+        },
     };
 }
