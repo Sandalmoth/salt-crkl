@@ -389,6 +389,11 @@ pub const ComputePassAccess = struct {
     write_groups: []const Group = &.{},
 };
 
+pub const Present = struct {
+    texture: *const Texture,
+    swapchain: *const Swapchain,
+};
+
 pub const ClearValue = union(enum) {
     color: union(enum) {
         float: [4]f32,
@@ -571,8 +576,8 @@ pub const Context = struct {
         stagingAllocator: *const fn (*anyopaque, StagingAllocatorUsage) std.mem.Allocator,
         invalidate: *const fn (*anyopaque, []const u8) void, // for download staging allocator, call before reading, possibly a noop
 
-        acquireCommandList: *const fn (*anyopaque) CommandList,
-        submit: *const fn (*anyopaque, []const CommandList) Error!Fence,
+        acquireCommandList: *const fn (*anyopaque, std.mem.Allocator) Error!CommandList,
+        submit: *const fn (*anyopaque, []const CommandList, []const Present) Error!Fence,
 
         wait: *const fn (*anyopaque, Fence, u64) Error!void,
 
@@ -582,6 +587,9 @@ pub const Context = struct {
         // some more things to consider
         // textureSupported
     };
+
+    ptr: *anyopaque,
+    vtable: *const VTable,
 
     pub fn createSwapchain(ctx: Context, create_info: SwapchainCreateInfo) Error!*const Swapchain {
         return ctx.vtable.createSwapchain(ctx.ptr, create_info);
@@ -598,6 +606,12 @@ pub const Context = struct {
     pub fn destroyTexture(ctx: Context, texture: *const Texture) void {
         ctx.vtable.destroyTexture(ctx.ptr, texture);
     }
+    pub fn createBuffer(ctx: Context, create_info: BufferCreateInfo) Error!*const Buffer {
+        return ctx.vtable.createBuffer(ctx.ptr, create_info);
+    }
+    pub fn destroyBuffer(ctx: Context, texture: *const Buffer) void {
+        ctx.vtable.destroyBuffer(ctx.ptr, texture);
+    }
     pub fn createShader(ctx: Context, create_info: ShaderCreateInfo) Error!*const Shader {
         return ctx.vtable.createShader(ctx.ptr, create_info);
     }
@@ -613,9 +627,15 @@ pub const Context = struct {
     pub fn stagingAllocator(ctx: Context, usage: StagingAllocatorUsage) std.mem.Allocator {
         return ctx.vtable.stagingAllocator(ctx.ptr, usage);
     }
-
-    ptr: *anyopaque,
-    vtable: *const VTable,
+    pub fn acquireCommandList(ctx: Context, arena: std.mem.Allocator) Error!CommandList {
+        return ctx.vtable.acquireCommandList(ctx.ptr, arena);
+    }
+    pub fn submit(ctx: Context, command_lists: []const CommandList, presents: []const Present) Error!Fence {
+        return ctx.vtable.submit(ctx.ptr, command_lists, presents);
+    }
+    pub fn wait(ctx: Context, fence: Fence, timeout: u64) Error!void {
+        return ctx.vtable.wait(ctx.ptr, fence, timeout);
+    }
 };
 
 pub const CommandList = struct {
@@ -659,8 +679,6 @@ pub const CommandList = struct {
         dispatchIndirect: *const fn (*anyopaque, u64, *const Buffer, u64) void, // root_data indirect_buffer & offset
         endComputePass: *const fn (*anyopaque) void,
 
-        present: *const fn (*anyopaque, *const Texture, *const Swapchain) void,
-
         // some more things to consider
         // debugLabel
         // timestamp
@@ -668,4 +686,20 @@ pub const CommandList = struct {
 
     ptr: *anyopaque,
     vtable: *const VTable,
+
+    pub fn bufferUpload(
+        command_list: CommandList,
+        src: anytype,
+        dst: *const Buffer,
+        dst_offset: u64,
+    ) void {
+        const info = @typeInfo(@TypeOf(src));
+        if (info != .pointer) @compileError("bufferUpload must be a regular pointer or a slice");
+        const bytes = switch (info.pointer.size) {
+            .one => std.mem.asBytes(src),
+            .slice => std.mem.sliceAsBytes(src),
+            else => @compileError("bufferUpload must be regular pointer or slice"),
+        };
+        command_list.vtable.bufferUpload(command_list.ptr, bytes, dst, dst_offset);
+    }
 };

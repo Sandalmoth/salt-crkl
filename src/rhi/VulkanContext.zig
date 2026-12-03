@@ -95,24 +95,24 @@ const vtable: rhi.Context.VTable = .{
     .destroySwapchain = destroySwapchain,
     .acquireSwapchain = acquireSwapchain,
     .createGroup = undefined,
-    .createBuffer = undefined,
-    .createTexture = undefined,
+    .createBuffer = createBuffer,
+    .createTexture = createTexture,
     .createSampler = undefined,
     .createShader = createShader,
     .createGraphicsPipeline = createGraphicsPipeline,
     .createComputePipeline = undefined,
-    .destroyBuffer = undefined,
     .destroyGroup = undefined,
-    .destroyTexture = undefined,
+    .destroyBuffer = destroyBuffer,
+    .destroyTexture = destroyTexture,
     .destroySampler = undefined,
     .destroyShader = destroyShader,
     .destroyGraphicsPipeline = queueDestroyGraphicsPipeline,
     .destroyComputePipeline = undefined,
-    .stagingAllocator = undefined,
+    .stagingAllocator = stagingAllocator,
     .invalidate = undefined,
-    .acquireCommandList = undefined,
-    .submit = undefined,
-    .wait = undefined,
+    .acquireCommandList = acquireCommandList,
+    .submit = submit,
+    .wait = wait,
     .setBufferGroup = undefined,
     .setTextureGroup = undefined,
 };
@@ -155,14 +155,13 @@ const Group = struct {
 
 const Swapchain = struct {
     public: rhi.Swapchain,
-    acquired: bool,
     window: rhi.Window,
     surface: vk.SurfaceKHR,
     swapchain: vk.SwapchainKHR,
     images: []vk.Image,
     views: []vk.ImageView,
     release_semaphores: []vk.Semaphore,
-    image_index: ?u32,
+    image_index: ?u32, // null if not acquired
     acquire_semaphore: vk.Semaphore,
     must_recreate: bool,
 };
@@ -180,6 +179,60 @@ const GraphicsPipeline = struct {
 const CommandPool = struct {
     pool: vk.CommandPool,
     buffer: vk.CommandBuffer,
+};
+
+const CommandList = struct {
+    const Command = union(enum) {
+        buffer_upload: struct {
+            src: []const u8,
+            dst: *Buffer,
+            dst_offset: u64,
+        },
+    };
+
+    const vtable: rhi.CommandList.VTable = .{
+        .beginComputePass = undefined,
+        .beginRenderPass = undefined,
+        .bindComputePipeline = undefined,
+        .bindGraphicsPipeline = undefined,
+        .blit = undefined,
+        .bufferCopy = undefined,
+        .bufferDownload = undefined,
+        .bufferUpload = bufferUpload,
+        .dispatch = undefined,
+        .dispatchIndirect = undefined,
+        .drawIndexed = undefined,
+        .drawIndexedIndirect = undefined,
+        .drawIndexedIndirectCount = undefined,
+        .endComputePass = undefined,
+        .endRenderPass = undefined,
+        .pushTmp = undefined,
+        .textureCopy = undefined,
+        .textureDownload = undefined,
+        .textureUpload = undefined,
+    };
+
+    ctx: *Context,
+    arena: std.mem.Allocator,
+    commands: std.ArrayList(Command) = .empty,
+    valid: bool = true,
+
+    fn bufferUpload(
+        ptr: *anyopaque,
+        src: []const u8,
+        rhi_dst: *const rhi.Buffer,
+        dst_offset: u64,
+    ) void {
+        const command_list: *CommandList = @ptrCast(@alignCast(ptr));
+        if (!command_list.valid) return;
+        const dst: *Buffer = @alignCast(@constCast(@fieldParentPtr("public", rhi_dst)));
+        command_list.commands.append(command_list.arena, .{
+            .buffer_upload = .{ .src = src, .dst = dst, .dst_offset = dst_offset },
+        }) catch |e| {
+            log.err("CommandList.bufferUpload failed ({}) and is now invalid", .{e});
+            command_list.valid = false;
+        };
+    }
 };
 
 gpa: std.mem.Allocator,
@@ -206,9 +259,9 @@ descriptor_pool: vk.DescriptorPool,
 descriptor_set: vk.DescriptorSet,
 
 graphics_command_pool_depot: Depot(CommandPool),
-present_command_pool_depot: Depot(CommandPool),
 acquire_semaphore_depot: Depot(vk.Semaphore),
 
+command_list_pool: std.heap.MemoryPool(CommandList),
 group_pool: std.heap.MemoryPool(Group),
 swapchain_pool: std.heap.MemoryPool(Swapchain),
 shader_pool: std.heap.MemoryPool(Shader),
@@ -219,8 +272,7 @@ deferred_destruction_queue: std.ArrayList(struct {
         graphics_pipeline: *GraphicsPipeline,
     },
     /// semaphore_value should be the value when the final use is done
-    graphics_semaphore_value: u64,
-    present_semaphore_value: u64,
+    semaphore_value: u64,
 }),
 deferred_destruction_counter: u32,
 
@@ -257,9 +309,9 @@ pub fn init(
     errdefer ctx.deinitPipelineLayout();
 
     ctx.graphics_command_pool_depot = .init(gpa);
-    ctx.present_command_pool_depot = .init(gpa);
     ctx.acquire_semaphore_depot = .init(gpa);
 
+    ctx.command_list_pool = .empty;
     ctx.group_pool = .empty;
     ctx.swapchain_pool = .empty;
     ctx.shader_pool = .empty;
@@ -299,25 +351,21 @@ pub fn deinit(rhi_ctx: rhi.Context) void {
         ctx.device.destroyCommandPool(item.data.pool, null);
     }
     ctx.graphics_command_pool_depot.deinit();
-    for (ctx.present_command_pool_depot.data.items) |item| {
-        ctx.device.freeCommandBuffers(item.data.pool, &.{item.data.buffer});
-        ctx.device.destroyCommandPool(item.data.pool, null);
-    }
-    ctx.present_command_pool_depot.deinit();
     for (ctx.acquire_semaphore_depot.data.items) |item| {
         ctx.device.destroySemaphore(item.data, null);
     }
     ctx.acquire_semaphore_depot.deinit();
+
+    // NOTE deviceWaitIdle guarantees nothing is in use
+    ctx.texture_allocator.sweep(std.math.maxInt(u64));
+    ctx.buffer_allocator.sweep(std.math.maxInt(u64));
+    ctx.sweep(std.math.maxInt(u64));
 
     ctx.download_allocator.deinit();
     ctx.upload_allocator.deinit();
     ctx.texture_allocator.deinit();
     ctx.buffer_allocator.deinit();
 
-    ctx.sweep() catch |e| {
-        log.warn("Failed sweep in deinit: {}", .{e});
-        return;
-    };
     std.debug.assert(ctx.deferred_destruction_queue.items.len == 0);
     ctx.deferred_destruction_queue.deinit(ctx.gpa);
 
@@ -325,6 +373,7 @@ pub fn deinit(rhi_ctx: rhi.Context) void {
     ctx.shader_pool.deinit(ctx.gpa);
     ctx.swapchain_pool.deinit(ctx.gpa);
     ctx.group_pool.deinit(ctx.gpa);
+    ctx.command_list_pool.deinit(ctx.gpa);
 
     ctx.deinitPipelineLayout();
     ctx.deinitDevice();
@@ -350,7 +399,6 @@ fn createSwapchain(
             .present_mode = .fifo,
             .size = .{ 0, 0 },
         } },
-        .acquired = false,
         .surface = surface,
         .window = create_info.window,
         .swapchain = .null,
@@ -403,7 +451,7 @@ fn acquireSwapchain(
         @fieldParentPtr("public", rhi_swapchain),
     ));
 
-    std.debug.assert(!swapchain.acquired);
+    std.debug.assert(swapchain.image_index == null);
 
     if (swapchain.must_recreate or swapchain.swapchain == .null) {
         ctx.recreateSwapchain(swapchain) catch |e| {
@@ -413,11 +461,13 @@ fn acquireSwapchain(
     }
 
     const acquire_semaphore = ctx.acquire_semaphore_depot.pop(
-        ctx.device.getSemaphoreCounterValue(ctx.present_queue.semaphore) catch |e| {
+        ctx.device.getSemaphoreCounterValue(ctx.graphics_queue.semaphore) catch |e| {
             return asContextError(e);
         },
-    ) orelse
-        ctx.device.createSemaphore(&.{}, null) catch return false;
+    ) orelse blk: {
+        try ctx.acquire_semaphore_depot.addCapacity();
+        break :blk ctx.device.createSemaphore(&.{}, null) catch return false;
+    };
     // NOTE the acquire semaphore is returned to the depot if we fail to acquire
 
     const result = ctx.device.acquireNextImageKHR(
@@ -431,7 +481,7 @@ fn acquireSwapchain(
             .image_index = undefined,
         },
         else => {
-            try ctx.acquire_semaphore_depot.push(acquire_semaphore, 0);
+            ctx.acquire_semaphore_depot.pushAssumeCapacity(acquire_semaphore, 0);
             return asContextError(e);
         },
     };
@@ -441,19 +491,16 @@ fn acquireSwapchain(
     }
     switch (result.result) {
         .success, .suboptimal_khr => {
-            swapchain.acquired = true;
             swapchain.image_index = result.image_index;
             swapchain.acquire_semaphore = acquire_semaphore;
         },
-        .timeout => {},
-        .not_ready => {},
-        .error_out_of_date_khr => {
-            try ctx.acquire_semaphore_depot.push(acquire_semaphore, 0);
+        .timeout, .not_ready, .error_out_of_date_khr => {
+            ctx.acquire_semaphore_depot.pushAssumeCapacity(acquire_semaphore, 0);
         },
         else => unreachable,
     }
 
-    return swapchain.acquired;
+    return swapchain.image_index != null;
 }
 
 fn recreateSwapchain(ctx: *Context, swapchain: *Swapchain) !void {
@@ -859,21 +906,266 @@ fn queueDestroyGraphicsPipeline(ptr: *anyopaque, rhi_pipeline: *const rhi.Graphi
     ));
     ctx.deferred_destruction_queue.appendAssumeCapacity(.{
         .object = .{ .graphics_pipeline = pipeline },
-        .graphics_semaphore_value = ctx.graphics_queue.value,
-        .present_semaphore_value = ctx.present_queue.value,
+        .semaphore_value = ctx.graphics_queue.value,
     });
     ctx.deferred_destruction_counter -= 1;
 }
 
-fn sweep(ctx: *Context) !void {
+fn createTexture(
+    ptr: *anyopaque,
+    create_info: rhi.TextureCreateInfo,
+) rhi.Context.Error!*const rhi.Texture {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    const texture = ctx.texture_allocator.create(create_info) catch |e| return asContextError(e);
+    return &texture.public;
+}
+
+fn destroyTexture(ptr: *anyopaque, rhi_texture: *const rhi.Texture) void {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    const texture: *Texture = @alignCast(@constCast(
+        @fieldParentPtr("public", rhi_texture),
+    ));
+    ctx.texture_allocator.queueDestroy(texture, ctx.graphics_queue.value);
+}
+
+fn createBuffer(
+    ptr: *anyopaque,
+    create_info: rhi.BufferCreateInfo,
+) rhi.Context.Error!*const rhi.Buffer {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    const buffer = ctx.buffer_allocator.create(create_info) catch |e| return asContextError(e);
+    return &buffer.public;
+}
+
+fn destroyBuffer(ptr: *anyopaque, rhi_buffer: *const rhi.Buffer) void {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    const buffer: *Buffer = @alignCast(@constCast(
+        @fieldParentPtr("public", rhi_buffer),
+    ));
+    ctx.buffer_allocator.queueDestroy(buffer, ctx.graphics_queue.value);
+}
+
+fn stagingAllocator(ptr: *anyopaque, usage: rhi.StagingAllocatorUsage) std.mem.Allocator {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    return .{
+        .ptr = switch (usage) {
+            .upload => &ctx.upload_allocator,
+            .download => &ctx.download_allocator,
+        },
+        .vtable = &.{
+            .alloc = StagingAllocator.alloc,
+            .resize = StagingAllocator.resize,
+            .remap = StagingAllocator.remap,
+            .free = StagingAllocator.free,
+        },
+    };
+}
+
+fn acquireCommandList(
+    ptr: *anyopaque,
+    arena: std.mem.Allocator,
+) rhi.Context.Error!rhi.CommandList {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    const command_list = try ctx.command_list_pool.create(ctx.gpa);
+    command_list.* = .{
+        .ctx = ctx,
+        .arena = arena,
+    };
+    return .{
+        .ptr = command_list,
+        .vtable = &CommandList.vtable,
+    };
+}
+
+fn submit(
+    ptr: *anyopaque,
+    rhi_command_lists: []const rhi.CommandList,
+    presents: []const rhi.Present,
+) rhi.Context.Error!rhi.Fence {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+
+    var arena_impl: std.heap.ArenaAllocator = .init(ctx.gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const graphics_command_pool = ctx.getCommandPool(
+        ctx.device.getSemaphoreCounterValue(ctx.graphics_queue.semaphore) catch |e|
+            return asContextError(e),
+    ) catch |e| return asContextError(e);
+    errdefer ctx.graphics_command_pool_depot.pushAssumeCapacity(
+        graphics_command_pool,
+        ctx.graphics_queue.value,
+    );
+    const graphics_command_buffer = graphics_command_pool.buffer;
+    ctx.device.beginCommandBuffer(
+        graphics_command_buffer,
+        &.{ .flags = .{ .one_time_submit = true } },
+    ) catch |e| return asContextError(e);
+    ctx.device.cmdBindDescriptorSets(
+        graphics_command_buffer,
+        .graphics,
+        ctx.pipeline_layout,
+        0,
+        &.{ctx.descriptor_set},
+        null,
+    );
+    ctx.device.cmdBindDescriptorSets(
+        graphics_command_buffer,
+        .compute,
+        ctx.pipeline_layout,
+        0,
+        &.{ctx.descriptor_set},
+        null,
+    );
+
+    for (rhi_command_lists) |rhi_command_list| {
+        const command_list: *CommandList = @ptrCast(@alignCast(rhi_command_list.ptr));
+        for (command_list.commands.items) |command| {
+            switch (command) {
+                else => log.err("command not implemented: {}", .{command}),
+            }
+        }
+    }
+
+    ctx.device.endCommandBuffer(graphics_command_buffer) catch |e| return asContextError(e);
+
+    const semaphore_wait_infos = try arena.alloc(vk.SemaphoreSubmitInfo, presents.len);
+    const semaphore_submit_infos = try arena.alloc(vk.SemaphoreSubmitInfo, presents.len + 1);
+    const image_indices = try arena.alloc(u32, presents.len);
+    const swapchains = try arena.alloc(vk.SwapchainKHR, presents.len);
+    const wait_semaphores = try arena.alloc(vk.Semaphore, presents.len);
+    const results = try arena.alloc(vk.Result, presents.len);
+    semaphore_submit_infos[0] = .{
+        .semaphore = ctx.graphics_queue.semaphore,
+        .value = ctx.graphics_queue.value + 1,
+        .stage_mask = .{ .all_commands = true },
+        .device_index = 0,
+    };
+    for (presents, 0..) |present, i| {
+        const swapchain: *Swapchain = @alignCast(@constCast(
+            @fieldParentPtr("public", present.swapchain),
+        ));
+        image_indices[i] = swapchain.image_index.?;
+        swapchains[i] = swapchain.swapchain;
+        wait_semaphores[i] = swapchain.release_semaphores[swapchain.image_index.?];
+        semaphore_wait_infos[i] = .{
+            .semaphore = swapchain.acquire_semaphore,
+            .value = 0, // binary
+            .stage_mask = .{ .all_commands = true },
+            .device_index = 0,
+        };
+        semaphore_submit_infos[i + 1] = .{
+            .semaphore = swapchain.release_semaphores[swapchain.image_index.?],
+            .value = 0, // binary
+            .stage_mask = .{ .all_commands = true },
+            .device_index = 0,
+        };
+    }
+    const graphics_submit_info: vk.SubmitInfo2 = .{
+        .command_buffer_info_count = 1,
+        .wait_semaphore_info_count = @intCast(semaphore_wait_infos.len),
+        .p_wait_semaphore_infos = semaphore_wait_infos.ptr,
+        .p_command_buffer_infos = &.{.{
+            .command_buffer = graphics_command_buffer,
+            .device_mask = 0,
+        }},
+        .signal_semaphore_info_count = @intCast(semaphore_submit_infos.len),
+        .p_signal_semaphore_infos = semaphore_submit_infos.ptr,
+    };
+    ctx.graphics_queue.queue.submit2(
+        &.{graphics_submit_info},
+        .null,
+    ) catch |e| return asContextError(e);
+    ctx.graphics_queue.value += 1;
+    ctx.graphics_command_pool_depot.pushAssumeCapacity(
+        graphics_command_pool,
+        ctx.graphics_queue.value,
+    );
+    for (presents) |present| {
+        const swapchain: *Swapchain = @alignCast(@constCast(
+            @fieldParentPtr("public", present.swapchain),
+        ));
+        ctx.acquire_semaphore_depot.pushAssumeCapacity(
+            swapchain.acquire_semaphore,
+            ctx.graphics_queue.value,
+        );
+        swapchain.acquire_semaphore = .null;
+    }
+
+    if (presents.len > 0) {
+        _ = ctx.present_queue.queue.presentKHR(&.{
+            .wait_semaphore_count = @intCast(wait_semaphores.len),
+            .p_wait_semaphores = wait_semaphores.ptr,
+            .swapchain_count = @intCast(presents.len),
+            .p_swapchains = swapchains.ptr,
+            .p_image_indices = image_indices.ptr,
+            .p_results = results.ptr,
+        }) catch |e| switch (e) {
+            // NOTE success and suboptimal are not errors
+            error.OutOfDateKHR => {}, // handle at a swapchain level
+            // not sure about SurfaceLostKHR; probably fine if general error, since acquire will trigger it per swapchain
+            else => return asContextError(e),
+        };
+        for (results, 0..) |result, i| {
+            const swapchain: *Swapchain = @alignCast(@constCast(
+                @fieldParentPtr("public", presents[i].swapchain),
+            ));
+            switch (result) {
+                .suboptimal_khr, .error_out_of_date_khr => swapchain.must_recreate = true,
+                else => {},
+            }
+            swapchain.image_index = null;
+        }
+    }
+
+    return @fromBackingInt(ctx.graphics_queue.value);
+}
+
+fn wait(ptr: *anyopaque, fence: rhi.Fence, timeout: u64) rhi.Context.Error!void {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    const semaphore_value = @backingInt(fence);
+    const result = ctx.device.waitSemaphores(&.{
+        .semaphore_count = 1,
+        .p_semaphores = @ptrCast(&ctx.graphics_queue.semaphore),
+        .p_values = @ptrCast(&semaphore_value),
+    }, timeout) catch |e| return asContextError(e);
+    if (result == .timeout) return error.Timeout;
+}
+
+fn getCommandPool(
+    ctx: *Context,
+    semaphore_value: u64,
+) !CommandPool {
+    const depot = &ctx.graphics_command_pool_depot;
+    const command_pool = depot.pop(semaphore_value) orelse blk: {
+        try depot.addCapacity();
+        const pool = try ctx.device.createCommandPool(&.{
+            .flags = .{},
+            .queue_family_index = ctx.graphics_queue.family,
+        }, null);
+        errdefer ctx.device.destroyCommandPool(pool, null);
+        var buffer: vk.CommandBuffer = undefined;
+        try ctx.device.allocateCommandBuffers(&.{
+            .command_pool = pool,
+            .level = .primary,
+            .command_buffer_count = 1,
+        }, @ptrCast(&buffer));
+        errdefer ctx.device.freeCommandBuffers(pool, 1, &buffer);
+        break :blk CommandPool{
+            .pool = pool,
+            .buffer = buffer,
+        };
+    };
+    try ctx.device.resetCommandPool(command_pool.pool, .{});
+    return command_pool;
+}
+
+fn sweep(ctx: *Context, semaphore_value: u64) void {
     var i = ctx.deferred_destruction_queue.items.len;
-    const gsv = try ctx.device.getSemaphoreCounterValue(ctx.graphics_queue.semaphore);
-    const psv = try ctx.device.getSemaphoreCounterValue(ctx.present_queue.semaphore);
     while (i > 0) {
         i -= 1;
         const item = ctx.deferred_destruction_queue.items[i];
-        if (gsv < item.graphics_semaphore_value) continue;
-        if (psv < item.present_semaphore_value) continue;
+        if (semaphore_value < item.semaphore_value) continue;
 
         switch (item.object) {
             .graphics_pipeline => |pipeline| {
@@ -1383,7 +1675,7 @@ fn initPipelineLayout(ctx: *Context) !void {
         .p_push_constant_ranges = @ptrCast(&vk.PushConstantRange{
             .stage_flags = .{ .vertex = true, .fragment = true, .compute = true },
             .offset = 0,
-            .size = 128,
+            .size = @sizeOf(u64),
         }),
     }, null);
     errdefer ctx.device.destroyPipelineLayout(ctx.pipeline_layout, null);
@@ -1520,7 +1812,7 @@ const BufferAllocator = struct {
     }
 
     /// semaphore_value should be the current value of the semaphore
-    fn sweep(alloc: *BufferAllocator, semaphore_value: u64) !void {
+    fn sweep(alloc: *BufferAllocator, semaphore_value: u64) void {
         var i = alloc.queue.items.len;
         while (i > 0) {
             if (semaphore_value >= alloc.queue.items[i - 1].semaphore_value) {
@@ -1968,7 +2260,6 @@ const TextureAllocator = struct {
 
     fn sweep(alloc: *TextureAllocator, semaphore_value: u64) void {
         var i = alloc.queue.items.len;
-        std.debug.print("{}\n", .{i});
         while (i > 0) {
             if (semaphore_value >= alloc.queue.items[i - 1].semaphore_value) {
                 const texture = alloc.queue.items[i - 1].texture;
@@ -1984,6 +2275,7 @@ const TextureAllocator = struct {
                     @fieldParentPtr("public", texture.public.default_view),
                 ));
                 // TODO non-default views
+                alloc.slots.release(view.public.device_address);
                 alloc.ctx.device.destroyImageView(view.view, null);
                 alloc.ctx.device.destroyImage(texture.image, null);
                 alloc.texture_pool.destroy(texture);
@@ -2230,11 +2522,13 @@ fn Depot(comptime T: type) type {
 
         gpa: std.mem.Allocator,
         data: std.ArrayList(Node),
+        capacity: usize,
 
         fn init(gpa: std.mem.Allocator) Self {
             return .{
                 .gpa = gpa,
                 .data = .empty,
+                .capacity = 0,
             };
         }
 
@@ -2243,9 +2537,14 @@ fn Depot(comptime T: type) type {
             depot.* = undefined;
         }
 
+        fn addCapacity(depot: *Self) !void {
+            try depot.data.ensureTotalCapacity(depot.gpa, depot.capacity + 1);
+            depot.capacity += 1;
+        }
+
         /// semaphore value when the data will be safe to use again
-        fn push(depot: *Self, data: T, semaphore_value: u64) !void {
-            try depot.data.append(depot.gpa, .{
+        fn pushAssumeCapacity(depot: *Self, data: T, semaphore_value: u64) void {
+            depot.data.appendAssumeCapacity(.{
                 .data = data,
                 .semaphore_value = semaphore_value,
             });
@@ -2436,6 +2735,7 @@ fn vulkanSamplerAddressMode(address_mode: rhi.AddressMode) vk.SamplerAddressMode
 }
 
 fn asContextError(e: anyerror) rhi.Context.Error {
+    log.debug("Remapped error: {}", .{e});
     return switch (e) {
         error.Platform => error.Platform,
         error.OutOfHostMemory => error.OutOfMemory,
