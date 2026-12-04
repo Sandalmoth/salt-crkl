@@ -451,9 +451,15 @@ fn acquireSwapchain(
         @fieldParentPtr("public", rhi_swapchain),
     ));
 
+    std.debug.print("{}\n", .{try ctx.platform.getFramebufferSize(swapchain.window)});
+
     std.debug.assert(swapchain.image_index == null);
 
-    if (swapchain.must_recreate or swapchain.swapchain == .null) {
+    const framebuffer_size = try ctx.platform.getFramebufferSize(swapchain.window);
+    if (swapchain.must_recreate or swapchain.swapchain == .null or
+        swapchain.public.info.size[0] != framebuffer_size.width or
+        swapchain.public.info.size[1] != framebuffer_size.height)
+    {
         ctx.recreateSwapchain(swapchain) catch |e| {
             if (e == error.Minimized) return false;
             return asContextError(e);
@@ -615,6 +621,8 @@ fn recreateSwapchain(ctx: *Context, swapchain: *Swapchain) !void {
             return e;
         };
     }
+
+    swapchain.must_recreate = false;
 
     // TODO recreate the graphics pipeline (if null or the format is changed)
 }
@@ -1027,14 +1035,68 @@ fn submit(
         }
     }
 
+    const swapchain_barriers = try arena.alloc(vk.ImageMemoryBarrier2, presents.len);
+    for (presents, 0..) |present, i| {
+        const swapchain: *Swapchain = @alignCast(@constCast(
+            @fieldParentPtr("public", present.swapchain),
+        ));
+        swapchain_barriers[i] = .{
+            .src_stage_mask = .{},
+            .src_access_mask = .{},
+            .dst_stage_mask = .{ .color_attachment_output = true },
+            .dst_access_mask = .{ .color_attachment_write = true },
+            .image = swapchain.images[swapchain.image_index.?],
+            .old_layout = .undefined,
+            .new_layout = .attachment_optimal,
+            .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .subresource_range = .{
+                .aspect_mask = .{ .color = true },
+                .base_array_layer = 0,
+                .base_mip_level = 0,
+                .layer_count = 1,
+                .level_count = 1,
+            },
+        };
+    }
+    ctx.device.cmdPipelineBarrier2(graphics_command_buffer, &.{
+        .image_memory_barrier_count = @intCast(swapchain_barriers.len),
+        .p_image_memory_barriers = swapchain_barriers.ptr,
+    });
+    // TODO copy from src textures to swapchain images
+    // will be done using a a full screen triangle draw, since copy/blit is not always supported
+    for (presents, 0..) |present, i| {
+        const swapchain: *Swapchain = @alignCast(@constCast(
+            @fieldParentPtr("public", present.swapchain),
+        ));
+        swapchain_barriers[i] = .{
+            .src_stage_mask = .{ .color_attachment_output = true },
+            .src_access_mask = .{ .color_attachment_write = true },
+            .dst_stage_mask = .{ .all_commands = true },
+            .dst_access_mask = .{ .memory_read = true }, // is there a specific access for present?
+            .image = swapchain.images[swapchain.image_index.?],
+            .old_layout = .attachment_optimal,
+            .new_layout = .present_src_khr,
+            .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .subresource_range = .{
+                .aspect_mask = .{ .color = true },
+                .base_array_layer = 0,
+                .base_mip_level = 0,
+                .layer_count = 1,
+                .level_count = 1,
+            },
+        };
+    }
+    ctx.device.cmdPipelineBarrier2(graphics_command_buffer, &.{
+        .image_memory_barrier_count = @intCast(swapchain_barriers.len),
+        .p_image_memory_barriers = swapchain_barriers.ptr,
+    });
+
     ctx.device.endCommandBuffer(graphics_command_buffer) catch |e| return asContextError(e);
 
     const semaphore_wait_infos = try arena.alloc(vk.SemaphoreSubmitInfo, presents.len);
     const semaphore_submit_infos = try arena.alloc(vk.SemaphoreSubmitInfo, presents.len + 1);
-    const image_indices = try arena.alloc(u32, presents.len);
-    const swapchains = try arena.alloc(vk.SwapchainKHR, presents.len);
-    const wait_semaphores = try arena.alloc(vk.Semaphore, presents.len);
-    const results = try arena.alloc(vk.Result, presents.len);
     semaphore_submit_infos[0] = .{
         .semaphore = ctx.graphics_queue.semaphore,
         .value = ctx.graphics_queue.value + 1,
@@ -1045,9 +1107,6 @@ fn submit(
         const swapchain: *Swapchain = @alignCast(@constCast(
             @fieldParentPtr("public", present.swapchain),
         ));
-        image_indices[i] = swapchain.image_index.?;
-        swapchains[i] = swapchain.swapchain;
-        wait_semaphores[i] = swapchain.release_semaphores[swapchain.image_index.?];
         semaphore_wait_infos[i] = .{
             .semaphore = swapchain.acquire_semaphore,
             .value = 0, // binary
@@ -1092,6 +1151,18 @@ fn submit(
         swapchain.acquire_semaphore = .null;
     }
 
+    const image_indices = try arena.alloc(u32, presents.len);
+    const swapchains = try arena.alloc(vk.SwapchainKHR, presents.len);
+    const wait_semaphores = try arena.alloc(vk.Semaphore, presents.len);
+    const results = try arena.alloc(vk.Result, presents.len);
+    for (presents, 0..) |present, i| {
+        const swapchain: *Swapchain = @alignCast(@constCast(
+            @fieldParentPtr("public", present.swapchain),
+        ));
+        image_indices[i] = swapchain.image_index.?;
+        swapchains[i] = swapchain.swapchain;
+        wait_semaphores[i] = swapchain.release_semaphores[swapchain.image_index.?];
+    }
     if (presents.len > 0) {
         _ = ctx.present_queue.queue.presentKHR(&.{
             .wait_semaphore_count = @intCast(wait_semaphores.len),
