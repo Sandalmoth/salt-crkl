@@ -188,25 +188,43 @@ const CommandList = struct {
             dst: *Buffer,
             dst_offset: u64,
         },
+        begin_render_pass: struct {
+            color_attachments: []const rhi.RenderAttachment,
+            depth_attachment: ?rhi.RenderAttachment,
+            stencil_attachment: ?rhi.RenderAttachment,
+            accesses: []rhi.RenderAccess,
+        },
+        bind_graphics_pipeline: struct {
+            pipeline: *GraphicsPipeline,
+            dynamic_state: rhi.DynamicState,
+        },
+        draw_indexed: struct {
+            root_data: u64,
+            index_buffer: *Buffer,
+            index_count: u32,
+            instance_count: u32,
+            first_index: u32,
+        },
+        end_render_pass: void,
     };
 
     const vtable: rhi.CommandList.VTable = .{
         .beginComputePass = undefined,
-        .beginRenderPass = undefined,
+        .beginRenderPass = beginRenderPass,
         .bindComputePipeline = undefined,
-        .bindGraphicsPipeline = undefined,
+        .bindGraphicsPipeline = bindGraphicsPipeline,
         .blit = undefined,
         .bufferCopy = undefined,
         .bufferDownload = undefined,
         .bufferUpload = bufferUpload,
         .dispatch = undefined,
         .dispatchIndirect = undefined,
-        .drawIndexed = undefined,
+        .drawIndexed = drawIndexed,
         .drawIndexedIndirect = undefined,
         .drawIndexedIndirectCount = undefined,
         .endComputePass = undefined,
-        .endRenderPass = undefined,
-        .pushTmp = undefined,
+        .endRenderPass = endRenderPass,
+        .pushTmp = pushTmp,
         .textureCopy = undefined,
         .textureDownload = undefined,
         .textureUpload = undefined,
@@ -229,7 +247,104 @@ const CommandList = struct {
         command_list.commands.append(command_list.arena, .{
             .buffer_upload = .{ .src = src, .dst = dst, .dst_offset = dst_offset },
         }) catch |e| {
-            log.err("CommandList.bufferUpload failed ({}) and is now invalid", .{e});
+            log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
+            command_list.valid = false;
+        };
+    }
+
+    fn beginRenderPass(
+        ptr: *anyopaque,
+        color_attachments: []const rhi.RenderAttachment,
+        depth_attachment: ?rhi.RenderAttachment,
+        stencil_attachment: ?rhi.RenderAttachment,
+        accesses: []rhi.RenderAccess,
+    ) void {
+        const command_list: *CommandList = @ptrCast(@alignCast(ptr));
+        if (!command_list.valid) return;
+        const color_attachments_copy = command_list.arena.dupe(
+            rhi.RenderAttachment,
+            color_attachments,
+        ) catch |e| {
+            log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
+            command_list.valid = false;
+            return;
+        };
+        const accesses_copy = command_list.arena.dupe(
+            rhi.RenderAccess,
+            accesses,
+        ) catch |e| {
+            log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
+            command_list.valid = false;
+            return;
+        };
+        command_list.commands.append(command_list.arena, .{
+            .begin_render_pass = .{
+                .color_attachments = color_attachments_copy,
+                .depth_attachment = depth_attachment,
+                .stencil_attachment = stencil_attachment,
+                .accesses = accesses_copy,
+            },
+        }) catch |e| {
+            log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
+            command_list.valid = false;
+        };
+    }
+
+    fn bindGraphicsPipeline(
+        ptr: *anyopaque,
+        rhi_pipeline: *const rhi.GraphicsPipeline,
+        dynamic_state: rhi.DynamicState,
+    ) void {
+        const command_list: *CommandList = @ptrCast(@alignCast(ptr));
+        if (!command_list.valid) return;
+        const pipeline: *GraphicsPipeline = @alignCast(@constCast(
+            @fieldParentPtr("public", rhi_pipeline),
+        ));
+        command_list.commands.append(command_list.arena, .{
+            .bind_graphics_pipeline = .{
+                .pipeline = pipeline,
+                .dynamic_state = dynamic_state,
+            },
+        }) catch |e| {
+            log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
+            command_list.valid = false;
+        };
+    }
+
+    fn pushTmp(ptr: *anyopaque, data: []const u8) rhi.CommandList.Error!u64 {
+        _ = ptr;
+        _ = data;
+        return 0;
+    }
+
+    fn drawIndexed(
+        ptr: *anyopaque,
+        root_data: u64,
+        rhi_index_buffer: *const rhi.Buffer,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+    ) void {
+        const command_list: *CommandList = @ptrCast(@alignCast(ptr));
+        if (!command_list.valid) return;
+        const index_buffer: *Buffer = @alignCast(@constCast(@fieldParentPtr("public", rhi_index_buffer)));
+        command_list.commands.append(command_list.arena, .{ .draw_indexed = .{
+            .root_data = root_data,
+            .index_buffer = index_buffer,
+            .index_count = index_count,
+            .instance_count = instance_count,
+            .first_index = first_index,
+        } }) catch |e| {
+            log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
+            command_list.valid = false;
+        };
+    }
+
+    fn endRenderPass(ptr: *anyopaque) void {
+        const command_list: *CommandList = @ptrCast(@alignCast(ptr));
+        if (!command_list.valid) return;
+        command_list.commands.append(command_list.arena, .{ .end_render_pass = {} }) catch |e| {
+            log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
             command_list.valid = false;
         };
     }

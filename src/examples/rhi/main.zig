@@ -133,44 +133,36 @@ pub fn main() !void {
 
         const command_list = try ctx.acquireCommandList(arena);
 
-        // var command_buffer: rhi.CommandBuffer = .init(arena, .graphics);
-        // try command_buffer.beginRenderPass(
-        //     &.{.{
-        //         .view = color_target.default_view,
-        //         .load_op = .clear,
-        //         .store_op = .store,
-        //         .clear_value = .float(.{ 0, 1.0, 0, 1.0 }),
-        //     }},
-        //     null,
-        //     null,
-        //     &.{},
-        //     &.{},
-        //     &.{},
-        // );
-        // try command_buffer.bindGraphicsPipeline(pipeline, .{
-        //     .viewport = .{
-        //         .x = 0,
-        //         .y = 0,
-        //         .width = 640,
-        //         .height = 480,
-        //         .min_depth = 0,
-        //         .max_depth = 1,
-        //     },
-        //     .scissor = .{
-        //         .x = 0,
-        //         .y = 0,
-        //         .width = 640,
-        //         .height = 480,
-        //     },
-        // });
-        // try command_buffer.pushConstant(vertex_buffer.device_address);
-        // try command_buffer.drawIndexed(index_buffer, 6, 1);
-        // try command_buffer.endRenderPass();
-
-        // try command_buffer.bindIndexBuffer(index_buffer, 0);
-        // try command_buffer.pushConstant(u64, vertex_buffer.buffer_device_address);
-        // try command_buffer.drawIndexedInstanced(6, 1, 0, 0, 0);
-        // try command_buffer.endRenderPass();
+        command_list.beginRenderPass(
+            &.{.{
+                .view = color_target.default_view,
+                .load_op = .clear,
+                .store_op = .store,
+                .clear_value = .float(.{ 0, 1.0, 0, 1.0 }),
+            }},
+            null,
+            null,
+            &.{},
+        );
+        command_list.bindGraphicsPipeline(pipeline, .{
+            .viewport = .{
+                .x = 0,
+                .y = 0,
+                .width = 640,
+                .height = 480,
+                .min_depth = 0,
+                .max_depth = 1,
+            },
+            .scissor = .{
+                .x = 0,
+                .y = 0,
+                .width = 640,
+                .height = 480,
+            },
+        });
+        const root_data = try command_list.pushTmp(vertex_buffer.device_address);
+        command_list.drawIndexed(root_data, index_buffer, 6, 1, 0);
+        command_list.endRenderPass();
 
         const fence = try ctx.submit(
             &.{command_list},
@@ -179,6 +171,16 @@ pub fn main() !void {
         try ctx.wait(fence, 100_000_000);
     }
 
+    // try command_buffer.pushConstant(vertex_buffer.device_address);
+    // try command_buffer.drawIndexed(index_buffer, 6, 1);
+    // try command_buffer.endRenderPass();
+
+    // try command_buffer.bindIndexBuffer(index_buffer, 0);
+    // try command_buffer.pushConstant(u64, vertex_buffer.buffer_device_address);
+    // try command_buffer.drawIndexedInstanced(6, 1, 0, 0, 0);
+    // try command_buffer.endRenderPass();
+    //
+    //
     // const ctx: *rhi.Context = try .create(gpa, .{
     //     .getInstanceProcAddress = &getInstanceProcAddress,
     //     .getRequiredInstanceExtensions = &getRequiredInstanceExtensions,

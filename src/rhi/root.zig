@@ -368,25 +368,26 @@ pub const BlitRegion = struct {
     mip_level: u32,
 };
 
-pub const RenderingAttachment = struct {
+pub const RenderAttachment = struct {
     view: *const View,
     load_op: LoadOp,
     store_op: StoreOp,
     clear_value: ?ClearValue = null,
 };
 
-pub const RenderPassAccess = struct {
-    color_attachments: []const RenderingAttachment = &.{},
-    depth_attachment: ?RenderingAttachment = null,
-    stencil_attachment: ?RenderingAttachment = null,
-    vertex_read_groups: []const Group = &.{},
-    fragment_read_groups: []const Group = &.{},
-    fragment_write_groups: []const Group = &.{},
+pub const AccessType = enum {
+    read,
+    read_write,
 };
 
-pub const ComputePassAccess = struct {
-    read_groups: []const Group = &.{},
-    write_groups: []const Group = &.{},
+pub const RenderAccess = struct {
+    group: *const Group,
+    access: AccessType,
+};
+
+pub const ComputeAccess = struct {
+    group: *const Group,
+    access: AccessType,
 };
 
 pub const Present = struct {
@@ -663,11 +664,11 @@ pub const CommandList = struct {
         // return a device address, replaces uniforms and "single use" streamed buffers
         pushTmp: *const fn (*anyopaque, []const u8) Error!u64,
 
-        beginRenderPass: *const fn (*anyopaque, []const RenderingAttachment, ?*RenderingAttachment, ?*RenderingAttachment) void,
+        beginRenderPass: *const fn (*anyopaque, []const RenderAttachment, ?RenderAttachment, ?RenderAttachment, []RenderAccess) void,
         bindGraphicsPipeline: *const fn (*anyopaque, *const GraphicsPipeline, DynamicState) void,
         // takes a single gpu pointer for data (which could be in a buffer or from pushTmp)
         // we don't need to specify an instance buffer or offset, just use a device address
-        drawIndexed: *const fn (*anyopaque, u64, *const Buffer, u64, u32, u32) void, // root_data index_buffer & offset, index_count instance_count
+        drawIndexed: *const fn (*anyopaque, u64, *const Buffer, u32, u32, u32) void, // root_data index_buffer & offset, index_count instance_count
         // note that we assume stride == @sizeOf(DrawIndexedIndirectCommand), a packed buffer
         drawIndexedIndirect: *const fn (*anyopaque, u64, *const Buffer, u64, *const Buffer, u64, u32) void, // root_data, index_buffer & offset, indirect buffer & offset, draw_count
         drawIndexedIndirectCount: *const fn (*anyopaque, u64, *const Buffer, u64, *const Buffer, u64, *const Buffer, u64, u32) void, // root_data, index_buffer & offset, indirect_buffer & offset, count buffer & offset, max_count
@@ -701,5 +702,59 @@ pub const CommandList = struct {
             else => @compileError("bufferUpload must be regular pointer or slice"),
         };
         command_list.vtable.bufferUpload(command_list.ptr, bytes, dst, dst_offset);
+    }
+
+    pub fn beginRenderPass(
+        command_list: CommandList,
+        color_attachments: []const RenderAttachment,
+        depth_attachment: ?RenderAttachment,
+        stencil_attachment: ?RenderAttachment,
+        accesses: []RenderAccess,
+    ) void {
+        command_list.vtable.beginRenderPass(
+            command_list.ptr,
+            color_attachments,
+            depth_attachment,
+            stencil_attachment,
+            accesses,
+        );
+    }
+
+    pub fn bindGraphicsPipeline(
+        command_list: CommandList,
+        pipeline: *const GraphicsPipeline,
+        dynamic_state: DynamicState,
+    ) void {
+        command_list.vtable.bindGraphicsPipeline(command_list.ptr, pipeline, dynamic_state);
+    }
+
+    pub fn pushTmp(
+        command_list: CommandList,
+        data: anytype,
+    ) Error!u64 {
+        // TODO ensure it's POD?
+        return command_list.vtable.pushTmp(command_list.ptr, std.mem.asBytes(&data));
+    }
+
+    pub fn drawIndexed(
+        command_list: CommandList,
+        root_data: u64,
+        index_buffer: *const Buffer,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+    ) void {
+        command_list.vtable.drawIndexed(
+            command_list.ptr,
+            root_data,
+            index_buffer,
+            index_count,
+            instance_count,
+            first_index,
+        );
+    }
+
+    pub fn endRenderPass(command_list: CommandList) void {
+        command_list.vtable.endRenderPass(command_list.ptr);
     }
 };
