@@ -25,6 +25,7 @@ pub const Platform = struct {
 pub const Config = struct {
     name: [:0]const u8,
     preferred_physical_device: ?[]const u8 = null,
+    tmp_size: usize = 32 * 1024 * 1024,
     upload_staging_size: usize = 512 * 1024 * 1024,
     download_staging_size: usize = 128 * 1024 * 1024,
     enable_debug: bool = @import("builtin").mode == .debug,
@@ -182,6 +183,28 @@ const CommandPool = struct {
 };
 
 const CommandList = struct {
+    const vtable: rhi.CommandList.VTable = .{
+        .beginComputePass = undefined,
+        .beginRenderPass = beginRenderPass,
+        .bindComputePipeline = undefined,
+        .bindGraphicsPipeline = bindGraphicsPipeline,
+        .blit = undefined,
+        .bufferCopy = undefined,
+        .bufferDownload = undefined,
+        .bufferUpload = bufferUpload,
+        .dispatch = undefined,
+        .dispatchIndirect = undefined,
+        .drawIndexed = drawIndexed,
+        .drawIndexedIndirect = undefined,
+        .drawIndexedIndirectCount = undefined,
+        .endComputePass = undefined,
+        .endRenderPass = endRenderPass,
+        .pushTmp = pushTmp,
+        .textureCopy = undefined,
+        .textureDownload = undefined,
+        .textureUpload = undefined,
+    };
+
     const Command = union(enum) {
         buffer_upload: struct {
             src: []const u8,
@@ -208,31 +231,15 @@ const CommandList = struct {
         end_render_pass: void,
     };
 
-    const vtable: rhi.CommandList.VTable = .{
-        .beginComputePass = undefined,
-        .beginRenderPass = beginRenderPass,
-        .bindComputePipeline = undefined,
-        .bindGraphicsPipeline = bindGraphicsPipeline,
-        .blit = undefined,
-        .bufferCopy = undefined,
-        .bufferDownload = undefined,
-        .bufferUpload = bufferUpload,
-        .dispatch = undefined,
-        .dispatchIndirect = undefined,
-        .drawIndexed = drawIndexed,
-        .drawIndexedIndirect = undefined,
-        .drawIndexedIndirectCount = undefined,
-        .endComputePass = undefined,
-        .endRenderPass = endRenderPass,
-        .pushTmp = pushTmp,
-        .textureCopy = undefined,
-        .textureDownload = undefined,
-        .textureUpload = undefined,
+    const Slab = struct {
+        allocation: TmpAllocator.Allocation,
+        cursor: usize,
     };
 
     ctx: *Context,
     arena: std.mem.Allocator,
     commands: std.ArrayList(Command) = .empty,
+    slabs: std.ArrayList(Slab) = .empty,
     valid: bool = true,
 
     fn bufferUpload(
@@ -312,9 +319,36 @@ const CommandList = struct {
     }
 
     fn pushTmp(ptr: *anyopaque, data: []const u8) rhi.CommandList.Error!u64 {
-        _ = ptr;
-        _ = data;
-        return 0;
+        const command_list: *CommandList = @ptrCast(@alignCast(ptr));
+
+        // OPTIMIZE pack the data better to improve cache locality on gpu reads
+
+        var max_slab_size: usize = 512; // half the minimum slab size
+        var device_address: u64 = 0;
+        for (command_list.slabs.items) |*slab| {
+            max_slab_size = @max(max_slab_size, slab.allocation.mapped_memory.len);
+            const dst = std.mem.alignForward(usize, slab.cursor, 64);
+            if (dst + data.len <= slab.allocation.mapped_memory.len) {
+                device_address = slab.allocation.device_address + dst;
+                @memcpy(slab.allocation.mapped_memory[dst..], data);
+                slab.cursor += data.len;
+            }
+        }
+
+        if (device_address == 0) {
+            max_slab_size = @max(max_slab_size, std.math.ceilPowerOfTwoAssert(usize, data.len));
+            try command_list.slabs.ensureUnusedCapacity(command_list.arena, 1);
+            var slab: Slab = .{
+                .allocation = command_list.ctx.tmp_allocator.allocate(2 * max_slab_size) catch
+                    return error.OutOfMemory,
+                .cursor = 0,
+            };
+            device_address = slab.allocation.device_address;
+            slab.cursor += data.len;
+            command_list.slabs.appendAssumeCapacity(slab);
+        }
+
+        return device_address;
     }
 
     fn drawIndexed(
@@ -373,7 +407,7 @@ pipeline_layout: vk.PipelineLayout,
 descriptor_pool: vk.DescriptorPool,
 descriptor_set: vk.DescriptorSet,
 
-graphics_command_pool_depot: Depot(CommandPool),
+command_pool_depot: Depot(CommandPool),
 acquire_semaphore_depot: Depot(vk.Semaphore),
 
 command_list_pool: std.heap.MemoryPool(CommandList),
@@ -395,6 +429,7 @@ buffer_allocator: BufferAllocator,
 texture_allocator: TextureAllocator,
 upload_allocator: StagingAllocator,
 download_allocator: StagingAllocator,
+tmp_allocator: TmpAllocator,
 
 pub fn init(
     gpa: std.mem.Allocator,
@@ -423,7 +458,7 @@ pub fn init(
     try ctx.initPipelineLayout();
     errdefer ctx.deinitPipelineLayout();
 
-    ctx.graphics_command_pool_depot = .init(gpa);
+    ctx.command_pool_depot = .init(gpa);
     ctx.acquire_semaphore_depot = .init(gpa);
 
     ctx.command_list_pool = .empty;
@@ -443,6 +478,8 @@ pub fn init(
     errdefer ctx.upload_allocator.deinit();
     ctx.download_allocator = try .init(ctx, .download);
     errdefer ctx.download_allocator.deinit();
+    ctx.tmp_allocator = try .init(ctx);
+    errdefer ctx.tmp_allocator.deinit();
 
     return .{
         .ptr = ctx,
@@ -461,11 +498,11 @@ pub fn deinit(rhi_ctx: rhi.Context) void {
         return; // leak memory and vulkan resources and let the OS deal with it
     };
 
-    for (ctx.graphics_command_pool_depot.data.items) |item| {
+    for (ctx.command_pool_depot.data.items) |item| {
         ctx.device.freeCommandBuffers(item.data.pool, &.{item.data.buffer});
         ctx.device.destroyCommandPool(item.data.pool, null);
     }
-    ctx.graphics_command_pool_depot.deinit();
+    ctx.command_pool_depot.deinit();
     for (ctx.acquire_semaphore_depot.data.items) |item| {
         ctx.device.destroySemaphore(item.data, null);
     }
@@ -473,9 +510,11 @@ pub fn deinit(rhi_ctx: rhi.Context) void {
 
     // NOTE deviceWaitIdle guarantees nothing is in use
     ctx.texture_allocator.sweep(std.math.maxInt(u64));
-    ctx.buffer_allocator.sweep(std.math.maxInt(u64));
+    ctx.tmp_allocator.sweep(std.math.maxInt(u64)); // not actually needed
+    ctx.buffer_allocator.sweep(std.math.maxInt(u64)); // not actually needed
     ctx.sweep(std.math.maxInt(u64));
 
+    ctx.tmp_allocator.deinit();
     ctx.download_allocator.deinit();
     ctx.upload_allocator.deinit();
     ctx.texture_allocator.deinit();
@@ -1111,21 +1150,21 @@ fn submit(
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
 
-    const graphics_command_pool = ctx.getCommandPool(
+    const command_pool = ctx.getCommandPool(
         ctx.device.getSemaphoreCounterValue(ctx.graphics_queue.semaphore) catch |e|
             return asContextError(e),
     ) catch |e| return asContextError(e);
-    errdefer ctx.graphics_command_pool_depot.pushAssumeCapacity(
-        graphics_command_pool,
+    errdefer ctx.command_pool_depot.pushAssumeCapacity(
+        command_pool,
         ctx.graphics_queue.value,
     );
-    const graphics_command_buffer = graphics_command_pool.buffer;
+    const command_buffer = command_pool.buffer;
     ctx.device.beginCommandBuffer(
-        graphics_command_buffer,
+        command_buffer,
         &.{ .flags = .{ .one_time_submit = true } },
     ) catch |e| return asContextError(e);
     ctx.device.cmdBindDescriptorSets(
-        graphics_command_buffer,
+        command_buffer,
         .graphics,
         ctx.pipeline_layout,
         0,
@@ -1133,7 +1172,7 @@ fn submit(
         null,
     );
     ctx.device.cmdBindDescriptorSets(
-        graphics_command_buffer,
+        command_buffer,
         .compute,
         ctx.pipeline_layout,
         0,
@@ -1143,9 +1182,21 @@ fn submit(
 
     for (rhi_command_lists) |rhi_command_list| {
         const command_list: *CommandList = @ptrCast(@alignCast(rhi_command_list.ptr));
-        for (command_list.commands.items) |command| {
-            switch (command) {
-                else => log.err("command not implemented: {}", .{command}),
+        for (command_list.commands.items) |command_union| {
+            switch (command_union) {
+                .buffer_upload => |command| {
+                    const src = ctx.upload_allocator.buffer;
+                    const src_offset = @intFromPtr(command.src.ptr) -
+                        @intFromPtr(ctx.upload_allocator.mapped_memory.ptr);
+                    const dst = command.dst.slab.buffer;
+                    const dst_offset = command.dst.allocation.offset * BufferAllocator.Slab.granularity;
+                    ctx.device.cmdCopyBuffer(command_buffer, src, dst, &.{.{
+                        .src_offset = src_offset,
+                        .dst_offset = dst_offset,
+                        .size = command.src.len,
+                    }});
+                },
+                else => log.err("command not implemented: {}", .{command_union}),
             }
         }
     }
@@ -1174,7 +1225,7 @@ fn submit(
             },
         };
     }
-    ctx.device.cmdPipelineBarrier2(graphics_command_buffer, &.{
+    ctx.device.cmdPipelineBarrier2(command_buffer, &.{
         .image_memory_barrier_count = @intCast(swapchain_barriers.len),
         .p_image_memory_barriers = swapchain_barriers.ptr,
     });
@@ -1203,12 +1254,12 @@ fn submit(
             },
         };
     }
-    ctx.device.cmdPipelineBarrier2(graphics_command_buffer, &.{
+    ctx.device.cmdPipelineBarrier2(command_buffer, &.{
         .image_memory_barrier_count = @intCast(swapchain_barriers.len),
         .p_image_memory_barriers = swapchain_barriers.ptr,
     });
 
-    ctx.device.endCommandBuffer(graphics_command_buffer) catch |e| return asContextError(e);
+    ctx.device.endCommandBuffer(command_buffer) catch |e| return asContextError(e);
 
     const semaphore_wait_infos = try arena.alloc(vk.SemaphoreSubmitInfo, presents.len);
     const semaphore_submit_infos = try arena.alloc(vk.SemaphoreSubmitInfo, presents.len + 1);
@@ -1240,7 +1291,7 @@ fn submit(
         .wait_semaphore_info_count = @intCast(semaphore_wait_infos.len),
         .p_wait_semaphore_infos = semaphore_wait_infos.ptr,
         .p_command_buffer_infos = &.{.{
-            .command_buffer = graphics_command_buffer,
+            .command_buffer = command_buffer,
             .device_mask = 0,
         }},
         .signal_semaphore_info_count = @intCast(semaphore_submit_infos.len),
@@ -1251,8 +1302,8 @@ fn submit(
         .null,
     ) catch |e| return asContextError(e);
     ctx.graphics_queue.value += 1;
-    ctx.graphics_command_pool_depot.pushAssumeCapacity(
-        graphics_command_pool,
+    ctx.command_pool_depot.pushAssumeCapacity(
+        command_pool,
         ctx.graphics_queue.value,
     );
     for (presents) |present| {
@@ -1322,7 +1373,7 @@ fn getCommandPool(
     ctx: *Context,
     semaphore_value: u64,
 ) !CommandPool {
-    const depot = &ctx.graphics_command_pool_depot;
+    const depot = &ctx.command_pool_depot;
     const command_pool = depot.pop(semaphore_value) orelse blk: {
         try depot.addCapacity();
         const pool = try ctx.device.createCommandPool(&.{
@@ -2517,6 +2568,180 @@ const TextureAllocator = struct {
             .slab = slab,
             .allocation = allocation,
         };
+    }
+};
+
+const TmpAllocator = struct {
+    const granularity = 64;
+
+    const Allocation = struct {
+        mapped_memory: []u8,
+        device_address: u64,
+    };
+
+    const Deferred = struct {
+        semaphore_value: u64,
+        allocation: OffsetAllocation,
+    };
+
+    ctx: *Context,
+    memory: vk.DeviceMemory,
+    mapped_memory: []u8,
+    buffer: vk.Buffer,
+    allocator: OffsetAllocator,
+    queue: std.ArrayList(Deferred),
+    counter: usize,
+    device_address: u64,
+    allocations: []OffsetAllocation,
+
+    // actually, this allocator is more complicated than this
+    // the usage side needs to know both device addresses and mapped memory
+    // so we should define an object like that to return
+    // and we should store allocations like in the staging allocators
+
+    fn init(ctx: *Context) !TmpAllocator {
+        const size = ctx.config.tmp_size;
+        const granule_size: u32 = @intCast((size + granularity - 1) / granularity);
+
+        const buffer = try ctx.device.createBuffer(&.{
+            .size = size,
+            .usage = .{
+                .transfer_src = true,
+                .transfer_dst = true,
+                .storage_buffer = true,
+                .index_buffer = true,
+                .indirect_buffer = true,
+                .shader_device_address = true,
+            },
+            .sharing_mode = .exclusive,
+            .p_queue_family_indices = @ptrCast(&ctx.graphics_queue.family),
+            .queue_family_index_count = 1,
+        }, null);
+        errdefer ctx.device.destroyBuffer(buffer, null);
+
+        if (ctx.config.enable_debug) {
+            try ctx.device.setDebugUtilsObjectNameEXT(&.{
+                .object_type = .buffer,
+                .object_handle = @backingInt(buffer),
+                .p_object_name = "TMP_BUFFER",
+            });
+        }
+
+        var buffer_memreq = ctx.device.getBufferMemoryRequirements(buffer);
+        buffer_memreq.alignment = @max(buffer_memreq.alignment, granularity);
+
+        var memory_type_index: u32 = undefined;
+        var best_score: i32 = -999999;
+
+        const memory_types = ctx.physical_device_memory_properties.memory_types;
+        const memory_type_count = ctx.physical_device_memory_properties.memory_type_count;
+        for (memory_types[0..memory_type_count], 0..) |memory_type, i| {
+            // hard requirements
+            if (buffer_memreq.memory_type_bits &
+                (@as(u32, 1) << @intCast(i)) == 0) continue;
+            if (!memory_type.property_flags.host_visible) continue;
+            if (!memory_type.property_flags.host_coherent) continue;
+            // soft requirements
+            var score: i32 = 0;
+            if (memory_type.property_flags.device_local) score += 1;
+            if (score > best_score) {
+                best_score = score;
+                memory_type_index = @intCast(i);
+            }
+        }
+        if (best_score == -999999) {
+            log.err("TmpAllocator memory type unsupported", .{});
+            return error.Unsupported;
+        }
+
+        const alloc_flags: vk.MemoryAllocateFlagsInfo = .{
+            .device_mask = 0,
+            .flags = .{
+                .device_address = true,
+                .device_address_capture_replay = ctx.config.enable_debug,
+            },
+        };
+        const memory = try ctx.device.allocateMemory(&.{
+            .allocation_size = size,
+            .memory_type_index = memory_type_index,
+            .p_next = &alloc_flags,
+        }, null);
+        errdefer ctx.device.freeMemory(memory, null);
+
+        try ctx.device.bindBufferMemory(buffer, memory, 0);
+        const buffer_ptr: [*]u8 = @ptrCast((try ctx.device.mapMemory(memory, 0, size, .{})).?);
+
+        const device_address = ctx.device.getBufferDeviceAddress(&.{
+            .buffer = buffer,
+        });
+
+        const allocations = try ctx.gpa.alloc(OffsetAllocation, granule_size);
+        errdefer ctx.gpa.free(allocations);
+
+        return .{
+            .ctx = ctx,
+            .memory = memory,
+            .mapped_memory = buffer_ptr[0..size],
+            .buffer = buffer,
+            .allocator = try .init(
+                ctx.gpa,
+                @intCast(size / granularity),
+                @intCast(size / granularity),
+            ),
+            .queue = .empty,
+            .counter = 0,
+            .device_address = device_address,
+            .allocations = allocations,
+        };
+    }
+
+    fn deinit(allocator: *TmpAllocator) void {
+        allocator.ctx.device.destroyBuffer(allocator.buffer, null);
+        allocator.ctx.device.freeMemory(allocator.memory, null);
+        allocator.allocator.deinit(allocator.ctx.gpa);
+        allocator.queue.deinit(allocator.ctx.gpa);
+        allocator.ctx.gpa.free(allocator.allocations);
+        allocator.* = undefined;
+    }
+
+    fn allocate(allocator: *TmpAllocator, size: usize) !Allocation {
+        try allocator.queue.ensureUnusedCapacity(allocator.ctx.gpa, allocator.counter + 1);
+        const granule_size: u32 = @intCast((size + granularity - 1) / granularity);
+        const allocation = try allocator.allocator.allocate(granule_size);
+        allocator.counter += 1;
+        const slot = allocation.offset;
+        allocator.allocations[slot] = allocation;
+        const offset = allocation.offset * granularity;
+        return .{
+            .device_address = allocator.device_address + offset,
+            .mapped_memory = allocator.mapped_memory[offset .. offset + size],
+        };
+    }
+
+    /// semaphore_value should be the value when the final use is done
+    fn queueFree(allocator: *TmpAllocator, allocation: Allocation, semaphore_value: u64) void {
+        const offset_allocation = allocator.allocations[
+            (@intFromPtr(allocation.mapped_memory.ptr) -
+                @intFromPtr(allocator.mapped_memory.ptr)) / allocator.granularity
+        ];
+        allocator.queue.appendAssumeCapacity(.{
+            .semaphore_value = semaphore_value,
+            .allocation = offset_allocation,
+        });
+        allocator.counter -= 1;
+    }
+
+    /// semaphore_value should be the current value of the semaphore
+    fn sweep(alloc: *TmpAllocator, semaphore_value: u64) void {
+        var i = alloc.queue.items.len;
+        while (i > 0) {
+            if (semaphore_value >= alloc.queue.items[i - 1].semaphore_value) {
+                const allocation = alloc.queue.items[i - 1].allocation;
+                alloc.allocator.free(allocation);
+                _ = alloc.queue.swapRemove(i - 1);
+            }
+            i -= 1;
+        }
     }
 };
 
