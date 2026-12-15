@@ -141,17 +141,49 @@ const Texture = struct {
         },
         dedicated: vk.DeviceMemory,
     },
+
+    fn group(texture: *Texture) *Group {
+        return @ptrCast(@alignCast(@constCast(texture.public.group)));
+    }
+
+    fn fromPublic(rhi_texture: *const rhi.Texture) *Texture {
+        return @alignCast(@constCast(@fieldParentPtr("public", rhi_texture)));
+    }
 };
 
 const View = struct {
     public: rhi.View,
     view: vk.ImageView,
+
+    fn fromPublic(rhi_view: *const rhi.View) *View {
+        return @alignCast(@constCast(@fieldParentPtr("public", rhi_view)));
+    }
 };
 
 const Group = struct {
+    const Stage = enum {
+        none, // not as "clean" as an optional but much more practical
+        graphics,
+        compute,
+        transfer,
+    };
+
     public: rhi.Group,
     managed: bool,
+
     buffer_count: u32 = 0,
+    texture_count: u32 = 0,
+
+    // textures are in .general if nothing else is said
+    // this enables bindless access as both sampled and storage
+    layout_overrides: std.AutoArrayHashMapUnmanaged(*Texture, vk.ImageLayout),
+
+    last_write: Stage, // what stage was the last writer
+    readers: std.EnumSet(Stage), // what stage(s) are synchronized with the last write
+
+    fn fromPublic(rhi_group: *const rhi.Group) *Group {
+        return @alignCast(@constCast(@fieldParentPtr("public", rhi_group)));
+    }
 };
 
 const Swapchain = struct {
@@ -431,6 +463,8 @@ upload_allocator: StagingAllocator,
 download_allocator: StagingAllocator,
 tmp_allocator: TmpAllocator,
 
+epoch: u64, // synchronization epoch incremented on each command
+
 pub fn init(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -480,6 +514,8 @@ pub fn init(
     errdefer ctx.download_allocator.deinit();
     ctx.tmp_allocator = try .init(ctx);
     errdefer ctx.tmp_allocator.deinit();
+
+    ctx.epoch = 0;
 
     return .{
         .ptr = ctx,
@@ -1196,6 +1232,217 @@ fn submit(
                         .size = command.src.len,
                     }});
                 },
+                .begin_render_pass => |command| {
+                    var attachment_textures: std.ArrayList(*Texture) =
+                        try .initCapacity(arena, command.color_attachments.len + 2);
+                    for (command.color_attachments) |attachment| {
+                        attachment_textures.appendAssumeCapacity(.fromPublic(attachment.view.texture));
+                    }
+                    if (command.depth_attachment) |attachment| {
+                        attachment_textures.appendAssumeCapacity(.fromPublic(attachment.view.texture));
+                    }
+                    if (command.stencil_attachment) |attachment| {
+                        attachment_textures.appendAssumeCapacity(.fromPublic(attachment.view.texture));
+                    }
+
+                    var memory_barriers: std.ArrayList(vk.MemoryBarrier2) = .empty;
+                    var image_memory_barriers: std.ArrayList(vk.ImageMemoryBarrier2) = .empty;
+
+                    try memory_barriers.ensureUnusedCapacity(arena, command.accesses.len);
+
+                    for (command.accesses) |access| {
+                        const group: *Group = .fromPublic(access.group);
+                        if (access.access == .read) {
+                            // is graphics reading already synchronized?
+                            if (group.readers.contains(.graphics)) continue;
+                            // otherwise our global memory barrier must synchronize it
+                            memory_barriers.appendAssumeCapacity(.{
+                                .src_stage_mask = .{
+                                    .all_graphics = group.last_write == .graphics,
+                                    .compute_shader = group.last_write == .compute,
+                                    .all_transfer = group.last_write == .transfer,
+                                },
+                                .src_access_mask = .{
+                                    .memory_write = true,
+                                },
+                                .dst_stage_mask = .{
+                                    .all_graphics = true,
+                                },
+                                .dst_access_mask = .{
+                                    .memory_read = true,
+                                },
+                            });
+                            group.readers.insert(.graphics);
+                        } else {
+                            // writing always needs a barrier
+                            memory_barriers.appendAssumeCapacity(.{
+                                .src_stage_mask = .{
+                                    .all_graphics = group.last_write == .graphics or
+                                        group.readers.contains(.graphics),
+                                    .compute_shader = group.last_write == .compute or
+                                        group.readers.contains(.compute),
+                                    .all_transfer = group.last_write == .transfer or
+                                        group.readers.contains(.transfer),
+                                },
+                                .src_access_mask = .{
+                                    .memory_read = true,
+                                    .memory_write = true,
+                                },
+                                .dst_stage_mask = .{
+                                    .all_graphics = true,
+                                },
+                                .dst_access_mask = .{
+                                    .memory_read = true,
+                                    .memory_write = true,
+                                },
+                            });
+                            group.readers = .empty;
+                            group.last_write = .graphics;
+                        }
+
+                        outer: for (
+                            group.layout_overrides.keys(),
+                            group.layout_overrides.values(),
+                        ) |texture, layout| {
+                            // dont homogenize the layouts of attachment textures
+                            for (attachment_textures.items) |attachment_texture| {
+                                if (texture == attachment_texture) continue :outer;
+                            }
+                            // but otherwise return it to .general
+                            try image_memory_barriers.append(arena, .{
+                                .src_stage_mask = .{
+                                    .all_graphics = layout == .attachment_optimal,
+                                    .all_transfer = layout == .transfer_src_optimal or layout == .transfer_dst_optimal,
+                                },
+                                .src_access_mask = .{
+                                    .memory_read = true,
+                                    .memory_write = layout != .transfer_src_optimal,
+                                },
+                                .dst_stage_mask = .{
+                                    .color_attachment_output = true,
+                                },
+                                .dst_access_mask = .{
+                                    .color_attachment_write = true,
+                                },
+                                .old_layout = layout,
+                                .new_layout = .general,
+                                .src_queue_family_index = ctx.graphics_queue.family,
+                                .dst_queue_family_index = ctx.graphics_queue.family,
+                                .image = texture.image,
+                                .subresource_range = .{
+                                    .aspect_mask = .{ .color = true },
+                                    .base_mip_level = 0,
+                                    .level_count = texture.public.info.mip_levels,
+                                    .base_array_layer = 0,
+                                    .layer_count = texture.public.info.size[2],
+                                },
+                            });
+                        }
+                    }
+
+                    const color_attachment_infos: []vk.RenderingAttachmentInfo =
+                        if (command.color_attachments.len > 0)
+                            try arena.alloc(vk.RenderingAttachmentInfo, command.color_attachments.len)
+                        else
+                            &.{};
+                    // const depth_attachment_info: ?*vk.RenderingAttachmentInfo =
+                    //     if (command.depth_attachment != null)
+                    //         try arena.create(vk.RenderingAttachmentInfo)
+                    //     else
+                    //         null;
+                    // const stencil_attachment_info: ?*vk.RenderingAttachmentInfo =
+                    //     if (command.stencil_attachment != null)
+                    //         try arena.create(vk.RenderingAttachmentInfo)
+                    //     else
+                    //         null;
+
+                    var render_area_width: ?u32 = null;
+                    var render_area_height: ?u32 = null;
+
+                    for (command.color_attachments, 0..) |attachment, i| {
+                        const view: *View = .fromPublic(attachment.view);
+                        // const view: *View = @alignCast(@constCast(
+                        // @fieldParentPtr("public", attachment.view),
+                        // ));
+                        const texture: *Texture = @alignCast(@constCast(
+                            @fieldParentPtr("public", view.public.texture),
+                        ));
+                        const group = texture.group();
+                        const layout = group.layout_overrides.get(texture) orelse .general;
+
+                        // also checks that all attachments are the same size
+                        if (render_area_width == null) {
+                            render_area_width = texture.public.info.size[0];
+                        } else {
+                            std.debug.assert(render_area_width == texture.public.info.size[0]);
+                        }
+                        if (render_area_height == null) {
+                            render_area_height = texture.public.info.size[1];
+                        } else {
+                            std.debug.assert(render_area_height == texture.public.info.size[1]);
+                        }
+
+                        // OPTIMIZE batch all the layout transitions
+                        // FIXME insert minimal barrier and record this usage
+                        if (layout != .attachment_optimal) {
+                            try group.layout_overrides.ensureUnusedCapacity(arena, 1);
+                            try image_memory_barriers.append(arena, .{
+                                .src_stage_mask = .{ .all_commands = true },
+                                .src_access_mask = .{
+                                    .memory_read = true,
+                                    .memory_write = true,
+                                },
+                                .dst_stage_mask = .{ .color_attachment_output = true },
+                                .dst_access_mask = .{ .color_attachment_write = true },
+                                .old_layout = layout,
+                                .new_layout = .attachment_optimal,
+                                .src_queue_family_index = ctx.graphics_queue.family,
+                                .dst_queue_family_index = ctx.graphics_queue.family,
+                                .image = texture.image,
+                                .subresource_range = .{
+                                    .aspect_mask = .{ .color = true },
+                                    .base_mip_level = 0,
+                                    .level_count = texture.public.info.mip_levels,
+                                    .base_array_layer = 0,
+                                    .layer_count = texture.public.info.size[2],
+                                },
+                            });
+                            group.layout_overrides.putAssumeCapacity(texture, .attachment_optimal);
+                        }
+
+                        ctx.device.cmdPipelineBarrier2(
+                            command_buffer,
+                            &.{
+                                .memory_barrier_count = @intCast(memory_barriers.items.len),
+                                .p_memory_barriers = memory_barriers.items.ptr,
+                                .image_memory_barrier_count = @intCast(image_memory_barriers.items.len),
+                                .p_image_memory_barriers = image_memory_barriers.items.ptr,
+                            },
+                        );
+
+                        color_attachment_infos[i] = .{
+                            .image_view = view.view,
+                            .image_layout = group.layout_overrides.get(texture) orelse .general,
+                            .resolve_mode = .{},
+                            .resolve_image_layout = .undefined,
+                            .load_op = vulkanLoadOp(attachment.load_op),
+                            .store_op = vulkanStoreOp(attachment.store_op),
+                            .clear_value = if (attachment.clear_value) |clear_value|
+                                vulkanClearValue(clear_value)
+                            else
+                                undefined,
+                        };
+                    }
+                    if (command.depth_attachment) |attachment| {
+                        // TODO
+                        _ = attachment;
+                    }
+                    if (command.stencil_attachment) |attachment| {
+                        // TODO
+                        _ = attachment;
+                    }
+                },
+
                 else => log.err("command not implemented: {}", .{command_union}),
             }
         }
@@ -2009,6 +2256,9 @@ const BufferAllocator = struct {
             .public = .{ .info = .{ .name = &.{} } },
             .managed = true,
             .buffer_count = 1,
+            .last_write = .none,
+            .layout_overrides = .empty,
+            .readers = .empty,
         };
         errdefer alloc.ctx.group_pool.destroy(group);
 
@@ -2454,19 +2704,11 @@ const TextureAllocator = struct {
                     .info = .{ .name = &.{} },
                 },
                 .managed = true,
-                // .last_used = .{},
-                // .textures = .empty,
-                // .buffer_count = 0,
-                // .texture_state = .{
-                //     .owner = null,
-                //     .layout = .undefined,
-                // },
-                // .texture_state_overrides = .empty,
-                // .last_write_epoch = 0,
-                // .last_write_stage_mask = .{},
-                // .last_read_epoch = 0,
-                // .last_read_stage_mask = .{},
+                .last_write = .none,
+                .layout_overrides = .empty,
+                .readers = .empty,
             };
+            try group.layout_overrides.put(alloc.ctx.gpa, texture, .undefined);
             texture.public.group = &group.public;
         }
         // FIXME cleanup of group is very hard on errdefer, so don't have errors after it
