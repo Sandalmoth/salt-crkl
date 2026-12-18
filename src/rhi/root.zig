@@ -4,15 +4,50 @@ pub const Vulkan = @import("VulkanContext.zig");
 
 pub const Window = *anyopaque;
 
-pub const GroupCreateInfo = struct {
-    name: [:0]const u8 = &.{},
-};
+pub const DeviceAddress = enum(u64) { nil = 0, _ };
 
-pub const Group = struct {
-    info: struct {
-        name: [:0]const u8,
-    },
-};
+pub fn DevicePointer(comptime T: type) type {
+    _ = T;
+    return struct {
+        const Self = @This();
+
+        const nil: Self = .{ .addr = .nil };
+
+        addr: DeviceAddress,
+    };
+}
+
+pub fn DeviceSlice(comptime T: type) type {
+    return struct {
+        const Self = @This();
+
+        const empty = .{
+            .ptr = .nil,
+            .len = 0,
+        };
+
+        ptr: DevicePointer(T),
+        len: u64,
+
+        pub fn at(_slice: Self, index: u64) DevicePointer(T) {
+            std.debug.assert(index < _slice.len);
+            return .{ .addr = @fromBackingInt(@backingInt(_slice.ptr.addr) + @sizeOf(T) * index) };
+        }
+
+        pub fn slice(_slice: Self, begin: u64, end: u64) Self {
+            std.debug.assert(begin <= end and end <= slice.len);
+            return .{
+                .ptr = .{ .addr = @backingInt(_slice.ptr.addr) + @sizeOf(T) * begin },
+                .len = end - begin,
+            };
+        }
+    };
+}
+
+// i want createTexture to look like
+// fn createTexture(create_info, []View views) Texture
+// so it returns a texture (which is a view of the whole image)
+// and then if you asked for special views, the caller provides the memory
 
 pub const TextureCreateInfo = struct {
     usage: TextureUsage,
@@ -22,25 +57,20 @@ pub const TextureCreateInfo = struct {
     size: [3]u32, // x, y, z or layer_count
     samples: SampleCount = .count_1,
     views: []const ViewCreateInfo = &.{},
-    temporary: bool = false,
-    group: ?*const Group = null,
     name: [:0]const u8 = &.{},
 };
 
-pub const Texture = struct {
-    group: *const Group,
-    default_view: *const View,
-    views: []const View,
+pub const Texture = enum(u64) {
+    nil = 0,
+    _,
 
-    info: struct {
-        usage: TextureUsage,
-        size: [3]u32,
-        format: Format,
-        mip_levels: u32,
-        sample_count: SampleCount,
-        texture_type: TextureType,
-        name: [:0]const u8,
-    },
+    pub fn view(texture: Texture) View {
+        return @fromBackingInt(@intCast(@backingInt(texture)));
+    }
+
+    pub fn addr(texture: Texture) u20 {
+        return texture.view.addr();
+    }
 };
 
 pub const ViewCreateInfo = struct {
@@ -51,34 +81,19 @@ pub const ViewCreateInfo = struct {
     name: [:0]const u8 = &.{},
 };
 
-pub const View = struct {
-    device_address: u18,
-    texture: *const Texture,
+pub const View = enum(u64) {
+    const Detail = packed struct(u64) {
+        meta: u44,
+        addr: u20,
+    };
 
-    info: struct {
-        view_type: ViewType,
-        format: Format,
-        swizzle: ViewSwizzle,
-        range: ViewRange,
-        name: [:0]const u8,
-    },
-};
+    nil = 0,
+    _,
 
-pub const BufferCreateInfo = struct {
-    size: usize,
-    temporary: bool = false,
-    group: ?*const Group = null,
-    name: [:0]const u8 = &.{},
-};
-
-pub const Buffer = struct {
-    group: *const Group,
-    device_address: u64,
-
-    info: struct {
-        size: usize,
-        name: [:0]const u8,
-    },
+    pub fn addr(view: View) u20 {
+        const detail: Detail = @bitCast(view);
+        return detail.addr;
+    }
 };
 
 pub const SamplerCreateInfo = struct {
@@ -96,36 +111,19 @@ pub const SamplerCreateInfo = struct {
     name: [:0]const u8 = &.{},
 };
 
-pub const Sampler = struct {
-    device_address: u10,
+pub const Sampler = enum(u64) {
+    const Detail = packed struct(u64) {
+        meta: u54,
+        addr: u10,
+    };
 
-    info: struct {
-        mag_filter: Filter,
-        min_filter: Filter,
-        mipmap_filter: Filter,
-        address_mode_u: AddressMode,
-        address_mode_v: AddressMode,
-        address_mode_w: AddressMode,
-        mip_lod_bias: f32 = 0.0,
-        max_anisotropy: ?f32 = null,
-        compare_op: ?CompareOp,
-        min_lod: f32 = 0.0,
-        max_lod: ?f32 = null,
-        name: [:0]const u8 = &.{},
-    },
-};
+    nil = 0,
+    _,
 
-pub const ShaderCreateInfo = struct {
-    stage: Stage,
-    src: []const u32,
-    name: [:0]const u8 = &.{},
-};
-
-pub const Shader = struct {
-    info: struct {
-        stage: Stage,
-        name: [:0]const u8,
-    },
+    pub fn addr(sampler: Sampler) u10 {
+        const detail: Detail = @bitCast(sampler);
+        return detail.addr;
+    }
 };
 
 pub const GraphicsPipelineCreateInfo = struct {
@@ -139,17 +137,7 @@ pub const GraphicsPipelineCreateInfo = struct {
     name: [:0]const u8 = &.{},
 };
 
-pub const GraphicsPipeline = struct {
-    info: struct {
-        fragment_shader: bool,
-        polygon_mode: PolygonMode,
-        multisample: MultisampleState,
-        color_attachments: []const ColorAttachment,
-        depth_attachment_format: ?Format,
-        stencil_attachment_format: ?Format,
-        name: [:0]const u8,
-    },
-};
+pub const GraphicsPipeline = enum(u64) { nil = 0, _ };
 
 pub const ComputePipelineCreateInfo = struct {
     shader: *const Shader,
@@ -157,12 +145,7 @@ pub const ComputePipelineCreateInfo = struct {
     name: [:0]const u8 = &.{},
 };
 
-pub const ComputePipeline = struct {
-    info: struct {
-        local_size: [3]u32,
-        name: [:0]const u8,
-    },
-};
+pub const ComputePipeline = enum(u64) { nil = 0, _ };
 
 pub const SwapchainCreateInfo = struct {
     name: [:0]const u8 = &.{},
@@ -171,14 +154,16 @@ pub const SwapchainCreateInfo = struct {
     composition: Composition = .sdr,
 };
 
-pub const Swapchain = struct {
-    info: struct {
-        name: [:0]const u8,
-        present_mode: PresentMode,
-        composition: Composition,
-        size: [2]u32,
-    },
+pub const Swapchain = enum(u64) { nil = 0, _ };
+
+pub const ShaderCreateInfo = struct {
+    stage: ShaderStage,
+    src: []const u8,
+    name: [:0]const u8 = &.{},
 };
+
+pub const Shader = enum(u64) { nil = 0, _ };
+
 pub const MultisampleState = struct {
     sample_count: SampleCount = .count_1,
     enable_alpha_to_coverage: bool = false,
@@ -257,7 +242,7 @@ pub const CompareOp = enum {
     always,
 };
 
-pub const Stage = enum { vertex, fragment, compute };
+pub const ShaderStage = enum { vertex, fragment, compute };
 
 pub const PresentMode = enum {
     fifo,
@@ -373,26 +358,6 @@ pub const RenderAttachment = struct {
     load_op: LoadOp,
     store_op: StoreOp,
     clear_value: ?ClearValue = null,
-};
-
-pub const AccessType = enum {
-    read,
-    read_write,
-};
-
-pub const RenderAccess = struct {
-    group: *const Group,
-    access: AccessType,
-};
-
-pub const ComputeAccess = struct {
-    group: *const Group,
-    access: AccessType,
-};
-
-pub const Present = struct {
-    texture: *const Texture,
-    swapchain: *const Swapchain,
 };
 
 pub const ClearValue = union(enum) {
@@ -541,49 +506,60 @@ pub const DispatchIndirectCommand = extern struct {
 
 pub const Fence = enum(u64) { _ };
 
+const Stages = struct {
+    vertex: bool = false,
+    fragment: bool = false,
+    compute: bool = false,
+};
+
+const Access = enum {
+    read,
+    read_write,
+};
+
+const Layout = enum {
+    general,
+    read_only,
+};
+
 pub const Context = struct {
     pub const Error = error{
         Platform,
         OutOfMemory,
         OutOfDeviceMemory,
         Unsupported,
-        Invalid,
         Timeout,
         DeviceLost,
         Unknown,
     };
 
     pub const VTable = struct {
-        createSwapchain: *const fn (*anyopaque, SwapchainCreateInfo) Error!*const Swapchain,
-        destroySwapchain: *const fn (*anyopaque, *const Swapchain) void,
-        acquireSwapchain: *const fn (*anyopaque, *const Swapchain, u64) Error!bool,
+        createSwapchain: *const fn (*anyopaque, SwapchainCreateInfo) Error!Swapchain,
+        destroySwapchain: *const fn (*anyopaque, Swapchain) void,
+        acquireSwapchain: *const fn (*anyopaque, Swapchain, u64) Error!bool,
 
-        createGroup: *const fn (*anyopaque, GroupCreateInfo) Error!*const Group,
-        createBuffer: *const fn (*anyopaque, BufferCreateInfo) Error!*const Buffer,
-        createTexture: *const fn (*anyopaque, TextureCreateInfo) Error!*const Texture,
-        createSampler: *const fn (*anyopaque, SamplerCreateInfo) Error!*const Sampler,
-        createShader: *const fn (*anyopaque, ShaderCreateInfo) Error!*const Shader,
-        createGraphicsPipeline: *const fn (*anyopaque, GraphicsPipelineCreateInfo) Error!*const GraphicsPipeline,
-        createComputePipeline: *const fn (*anyopaque, ComputePipelineCreateInfo) Error!*const ComputePipeline,
+        createTexture: *const fn (*anyopaque, TextureCreateInfo, []View) Error!Texture,
+        createSampler: *const fn (*anyopaque, SamplerCreateInfo) Error!Sampler,
+        createShader: *const fn (*anyopaque, ShaderCreateInfo) Error!Shader,
+        createGraphicsPipeline: *const fn (*anyopaque, GraphicsPipelineCreateInfo) Error!GraphicsPipeline,
+        createComputePipeline: *const fn (*anyopaque, ComputePipelineCreateInfo) Error!ComputePipeline,
 
-        destroyGroup: *const fn (*anyopaque, *const Group) void,
-        destroyBuffer: *const fn (*anyopaque, *const Buffer) void,
-        destroyTexture: *const fn (*anyopaque, *const Texture) void,
-        destroySampler: *const fn (*anyopaque, *const Sampler) void,
-        destroyShader: *const fn (*anyopaque, *const Shader) void,
-        destroyGraphicsPipeline: *const fn (*anyopaque, *const GraphicsPipeline) void,
-        destroyComputePipeline: *const fn (*anyopaque, *const ComputePipeline) void,
+        destroyTexture: *const fn (*anyopaque, Texture) void,
+        destroySampler: *const fn (*anyopaque, Sampler) void,
+        destroyShader: *const fn (*anyopaque, Shader) void,
+        destroyGraphicsPipeline: *const fn (*anyopaque, GraphicsPipeline) void,
+        destroyComputePipeline: *const fn (*anyopaque, ComputePipeline) void,
 
         stagingAllocator: *const fn (*anyopaque, StagingAllocatorUsage) std.mem.Allocator,
         invalidate: *const fn (*anyopaque, []const u8) void, // for download staging allocator, call before reading, possibly a noop
 
-        acquireCommandList: *const fn (*anyopaque, std.mem.Allocator) Error!CommandList,
-        submit: *const fn (*anyopaque, []const CommandList, []const Present) Error!Fence,
+        alloc: *const fn (*anyopaque, u64) Error!DeviceAddress, // size
+        free: *const fn (*anyopaque, DeviceAddress) void,
+
+        acquireCommandList: *const fn (*anyopaque) CommandList,
+        submit: *const fn (*anyopaque, []const CommandList) Error!Fence,
 
         wait: *const fn (*anyopaque, Fence, u64) Error!void,
-
-        setBufferGroup: *const fn (*anyopaque, *const Buffer, ?*const Group) void,
-        setTextureGroup: *const fn (*anyopaque, *const Texture, ?*const Group) void,
 
         // some more things to consider
         // textureSupported
@@ -591,52 +567,6 @@ pub const Context = struct {
 
     ptr: *anyopaque,
     vtable: *const VTable,
-
-    pub fn createSwapchain(ctx: Context, create_info: SwapchainCreateInfo) Error!*const Swapchain {
-        return ctx.vtable.createSwapchain(ctx.ptr, create_info);
-    }
-    pub fn destroySwapchain(ctx: Context, swapchain: *const Swapchain) void {
-        ctx.vtable.destroySwapchain(ctx.ptr, swapchain);
-    }
-    pub fn acquireSwapchain(ctx: Context, swapchain: *const Swapchain, timeout: u64) Error!bool {
-        return ctx.vtable.acquireSwapchain(ctx.ptr, swapchain, timeout);
-    }
-    pub fn createTexture(ctx: Context, create_info: TextureCreateInfo) Error!*const Texture {
-        return ctx.vtable.createTexture(ctx.ptr, create_info);
-    }
-    pub fn destroyTexture(ctx: Context, texture: *const Texture) void {
-        ctx.vtable.destroyTexture(ctx.ptr, texture);
-    }
-    pub fn createBuffer(ctx: Context, create_info: BufferCreateInfo) Error!*const Buffer {
-        return ctx.vtable.createBuffer(ctx.ptr, create_info);
-    }
-    pub fn destroyBuffer(ctx: Context, texture: *const Buffer) void {
-        ctx.vtable.destroyBuffer(ctx.ptr, texture);
-    }
-    pub fn createShader(ctx: Context, create_info: ShaderCreateInfo) Error!*const Shader {
-        return ctx.vtable.createShader(ctx.ptr, create_info);
-    }
-    pub fn destroyShader(ctx: Context, shader: *const Shader) void {
-        ctx.vtable.destroyShader(ctx.ptr, shader);
-    }
-    pub fn createGraphicsPipeline(ctx: Context, create_info: GraphicsPipelineCreateInfo) Error!*const GraphicsPipeline {
-        return ctx.vtable.createGraphicsPipeline(ctx.ptr, create_info);
-    }
-    pub fn destroyGraphicsPipeline(ctx: Context, pipeline: *const GraphicsPipeline) void {
-        ctx.vtable.destroyGraphicsPipeline(ctx.ptr, pipeline);
-    }
-    pub fn stagingAllocator(ctx: Context, usage: StagingAllocatorUsage) std.mem.Allocator {
-        return ctx.vtable.stagingAllocator(ctx.ptr, usage);
-    }
-    pub fn acquireCommandList(ctx: Context, arena: std.mem.Allocator) Error!CommandList {
-        return ctx.vtable.acquireCommandList(ctx.ptr, arena);
-    }
-    pub fn submit(ctx: Context, command_lists: []const CommandList, presents: []const Present) Error!Fence {
-        return ctx.vtable.submit(ctx.ptr, command_lists, presents);
-    }
-    pub fn wait(ctx: Context, fence: Fence, timeout: u64) Error!void {
-        return ctx.vtable.wait(ctx.ptr, fence, timeout);
-    }
 };
 
 pub const CommandList = struct {
@@ -647,38 +577,45 @@ pub const CommandList = struct {
     pub const VTable = struct {
         // in principle anything could fail (from e.g. out of memory when appending the command)
         // but such failures will just error on submit instead to make the handling easier
+        // device addresses are used to replace buffer ids and offsets
+        // they can be translated on the backend into buffer + offset (probably using like a segment tree)
 
         // copies to/from upload/download staging buffers (from a stagingAllocator)
         // (which are handled via mapped as []u8 cpu memory)
-        bufferUpload: *const fn (*anyopaque, []const u8, *const Buffer, u64) void,
-        bufferDownload: *const fn (*anyopaque, *const Buffer, u64, []u8) void,
-        textureUpload: *const fn (*anyopaque, []const u8, *const Texture, TextureRegion) void,
-        textureDownload: *const fn (*anyopaque, *const Texture, TextureRegion, []u8) void,
+        upload: *const fn (*anyopaque, []const u8, DeviceAddress) void,
+        download: *const fn (*anyopaque, DeviceAddress, []const u8) void,
+        textureUpload: *const fn (*anyopaque, []const u8, Texture, TextureRegion) void,
+        textureDownload: *const fn (*anyopaque, Texture, TextureRegion, []u8) void,
 
         // copies between gpu side buffers or textures
-        bufferCopy: *const fn (*anyopaque, *const Buffer, u64, *const Buffer, u64, u64) void,
-        textureCopy: *const fn (*anyopaque, *const Texture, *const Texture, TextureCopyRegion) void,
-        blit: *const fn (*anyopaque, *const Texture, BlitRegion, *const Texture, BlitRegion, Filter) void,
+        copy: *const fn (*anyopaque, DeviceAddress, DeviceAddress, u64) void, // src_dev_addr, dst_dev_addr, size
+        textureCopy: *const fn (*anyopaque, Texture, Texture, TextureCopyRegion) void,
+        blit: *const fn (*anyopaque, *const Texture, BlitRegion, Texture, BlitRegion, Filter) void,
 
         // put data in a temporary buffer with lifetime equal to this command buffer
         // return a device address, replaces uniforms and "single use" streamed buffers
-        pushTmp: *const fn (*anyopaque, []const u8) Error!u64,
+        stream: *const fn (*anyopaque, []const u8) Error!u64,
 
-        beginRenderPass: *const fn (*anyopaque, []const RenderAttachment, ?RenderAttachment, ?RenderAttachment, []RenderAccess) void,
-        bindGraphicsPipeline: *const fn (*anyopaque, *const GraphicsPipeline, DynamicState) void,
+        beginRenderPass: *const fn (*anyopaque, []const RenderAttachment, ?*RenderAttachment, ?*RenderAttachment) void,
+        bindGraphicsPipeline: *const fn (*anyopaque, GraphicsPipeline, DynamicState) void,
         // takes a single gpu pointer for data (which could be in a buffer or from pushTmp)
         // we don't need to specify an instance buffer or offset, just use a device address
-        drawIndexed: *const fn (*anyopaque, u64, *const Buffer, u32, u32, u32) void, // root_data index_buffer & offset, index_count instance_count
+        drawIndexed: *const fn (*anyopaque, DeviceAddress, DeviceAddress, u32, u32) void, // root_data index_dev_addr index_count instance_count
         // note that we assume stride == @sizeOf(DrawIndexedIndirectCommand), a packed buffer
-        drawIndexedIndirect: *const fn (*anyopaque, u64, *const Buffer, u64, *const Buffer, u64, u32) void, // root_data, index_buffer & offset, indirect buffer & offset, draw_count
-        drawIndexedIndirectCount: *const fn (*anyopaque, u64, *const Buffer, u64, *const Buffer, u64, *const Buffer, u64, u32) void, // root_data, index_buffer & offset, indirect_buffer & offset, count buffer & offset, max_count
+        drawIndexedIndirect: *const fn (*anyopaque, DeviceAddress, DeviceAddress, DeviceAddress, u32) void, // root_data, index_dev_addr, indirect_dev_addr, draw_count
+        drawIndexedIndirectCount: *const fn (*anyopaque, DeviceAddress, DeviceAddress, DeviceAddress, DeviceAddress, u32) void, // root_data, index_dev_addr, indirect_dev_addr, count_dev_addr, max_count
         endRenderPass: *const fn (*anyopaque) void,
 
         beginComputePass: *const fn (*anyopaque) void,
-        bindComputePipeline: *const fn (*anyopaque, *const ComputePipeline) void,
-        dispatch: *const fn (*anyopaque, u64, u32, u32, u32) void, // root_data x y z
-        dispatchIndirect: *const fn (*anyopaque, u64, *const Buffer, u64) void, // root_data indirect_buffer & offset
+        bindComputePipeline: *const fn (*anyopaque, ComputePipeline) void,
+        dispatch: *const fn (*anyopaque, DeviceAddress, u32, u32, u32) void, // root_data x y z
+        dispatchIndirect: *const fn (*anyopaque, DeviceAddress, DeviceAddress) void, // root_data indirect_dev_addr
         endComputePass: *const fn (*anyopaque) void,
+
+        present: *const fn (*anyopaque, Texture, Swapchain) void,
+
+        sync: *const fn (*anyopaque, Stages, Access) void,
+        sync_texture: *const fn (*anyopaque, Texture, Stages, Access, Layout, bool) void, // bool is whether to discard contents
 
         // some more things to consider
         // debugLabel
@@ -687,74 +624,4 @@ pub const CommandList = struct {
 
     ptr: *anyopaque,
     vtable: *const VTable,
-
-    pub fn bufferUpload(
-        command_list: CommandList,
-        src: anytype,
-        dst: *const Buffer,
-        dst_offset: u64,
-    ) void {
-        const info = @typeInfo(@TypeOf(src));
-        if (info != .pointer) @compileError("bufferUpload must be a regular pointer or a slice");
-        const bytes = switch (info.pointer.size) {
-            .one => std.mem.asBytes(src),
-            .slice => std.mem.sliceAsBytes(src),
-            else => @compileError("bufferUpload must be regular pointer or slice"),
-        };
-        command_list.vtable.bufferUpload(command_list.ptr, bytes, dst, dst_offset);
-    }
-
-    pub fn beginRenderPass(
-        command_list: CommandList,
-        color_attachments: []const RenderAttachment,
-        depth_attachment: ?RenderAttachment,
-        stencil_attachment: ?RenderAttachment,
-        accesses: []RenderAccess,
-    ) void {
-        command_list.vtable.beginRenderPass(
-            command_list.ptr,
-            color_attachments,
-            depth_attachment,
-            stencil_attachment,
-            accesses,
-        );
-    }
-
-    pub fn bindGraphicsPipeline(
-        command_list: CommandList,
-        pipeline: *const GraphicsPipeline,
-        dynamic_state: DynamicState,
-    ) void {
-        command_list.vtable.bindGraphicsPipeline(command_list.ptr, pipeline, dynamic_state);
-    }
-
-    pub fn pushTmp(
-        command_list: CommandList,
-        data: anytype,
-    ) Error!u64 {
-        // TODO ensure it's POD?
-        return command_list.vtable.pushTmp(command_list.ptr, std.mem.asBytes(&data));
-    }
-
-    pub fn drawIndexed(
-        command_list: CommandList,
-        root_data: u64,
-        index_buffer: *const Buffer,
-        index_count: u32,
-        instance_count: u32,
-        first_index: u32,
-    ) void {
-        command_list.vtable.drawIndexed(
-            command_list.ptr,
-            root_data,
-            index_buffer,
-            index_count,
-            instance_count,
-            first_index,
-        );
-    }
-
-    pub fn endRenderPass(command_list: CommandList) void {
-        command_list.vtable.endRenderPass(command_list.ptr);
-    }
 };
