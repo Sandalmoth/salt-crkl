@@ -517,11 +517,6 @@ const Access = enum {
     read_write,
 };
 
-const Layout = enum {
-    general,
-    read_only,
-};
-
 pub const Context = struct {
     pub const Error = error{
         Platform,
@@ -615,7 +610,8 @@ pub const CommandList = struct {
         present: *const fn (*anyopaque, Texture, Swapchain) void,
 
         sync: *const fn (*anyopaque, Stages, Access) void,
-        sync_texture: *const fn (*anyopaque, Texture, Stages, Access, Layout, bool) void, // bool is whether to discard contents
+        // sync_texture is needed if you used a texture as a render target
+        syncTexture: *const fn (*anyopaque, Texture, Stages, Access, bool) void, // bool is whether to discard contents
 
         // some more things to consider
         // debugLabel
