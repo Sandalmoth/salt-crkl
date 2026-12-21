@@ -115,8 +115,8 @@ pub const Sampler = enum(u32) {
 };
 
 pub const GraphicsPipelineCreateInfo = struct {
-    vertex_shader: *const Shader,
-    fragment_shader: ?*const Shader,
+    vertex_shader: Shader,
+    fragment_shader: ?Shader,
     polygon_mode: PolygonMode = .fill,
     multisample: MultisampleState = .{},
     color_attachments: []const ColorAttachment,
@@ -146,7 +146,7 @@ pub const Swapchain = enum(u32) { nil = ~@as(u32, 0), _ };
 
 pub const ShaderCreateInfo = struct {
     stage: ShaderStage,
-    src: []const u8,
+    src: []const u32,
     name: [:0]const u8 = &.{},
 };
 
@@ -560,6 +560,18 @@ pub const Context = struct {
     }
     pub fn acquireSwapchain(ctx: Context, swapchain: Swapchain, timeout: u64) Error!?[2]u32 {
         return ctx.vtable.acquireSwapchain(ctx.ptr, swapchain, timeout);
+    }
+    pub fn createShader(ctx: Context, create_info: ShaderCreateInfo) Error!Shader {
+        return ctx.vtable.createShader(ctx.ptr, create_info);
+    }
+    pub fn destroyShader(ctx: Context, shader: Shader) void {
+        ctx.vtable.destroyShader(ctx.ptr, shader);
+    }
+    pub fn createGraphicsPipeline(ctx: Context, create_info: GraphicsPipelineCreateInfo) Error!GraphicsPipeline {
+        return ctx.vtable.createGraphicsPipeline(ctx.ptr, create_info);
+    }
+    pub fn destroyGraphicsPipeline(ctx: Context, pipeline: GraphicsPipeline) void {
+        ctx.vtable.destroyGraphicsPipeline(ctx.ptr, pipeline);
     }
 };
 

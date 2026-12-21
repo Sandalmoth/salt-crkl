@@ -31,10 +31,10 @@ pub const Config = struct {
     download_staging_size: usize = 64 * 1024 * 1024,
     max_view_count: u32 = 256 * 1024,
     max_sampler_count: u32 = 1024,
-    max_graphics_pipeline_count: u32 = 1024,
-    max_compute_pipeline_count: u32 = 1024,
-    max_shader_count: u32 = 1024,
-    max_swapchain_count: u32 = 32,
+    max_graphics_pipeline_count: u32 = 4 * 1024,
+    max_compute_pipeline_count: u32 = 4 * 1024,
+    max_shader_count: u32 = 16 * 1024,
+    max_swapchain_count: u32 = 1024,
     enable_debug: bool = @import("builtin").mode == .debug,
     enable_validation: bool = @import("builtin").mode == .debug,
 };
@@ -104,13 +104,13 @@ const vtable: rhi.Context.VTable = .{
     .acquireSwapchain = acquireSwapchain,
     .createTexture = undefined,
     .createSampler = undefined,
-    .createShader = undefined,
-    .createGraphicsPipeline = undefined,
+    .createShader = createShader,
+    .createGraphicsPipeline = createGraphicsPipeline,
     .createComputePipeline = undefined,
     .destroyTexture = undefined,
     .destroySampler = undefined,
-    .destroyShader = undefined,
-    .destroyGraphicsPipeline = undefined,
+    .destroyShader = destroyShader,
+    .destroyGraphicsPipeline = queueDestroyGraphicsPipeline,
     .destroyComputePipeline = undefined,
     .stagingAllocator = undefined,
     .invalidate = undefined,
@@ -198,7 +198,7 @@ command_list_pool: std.heap.MemoryPool(CommandList),
 
 deferred_destruction_queue: std.ArrayList(struct {
     object: union(enum) {
-        graphics_pipeline: *GraphicsPipeline,
+        graphics_pipeline_handle: rhi.GraphicsPipeline,
     },
     /// semaphore_value should be the value when the final use is done
     semaphore_value: u64,
@@ -267,6 +267,10 @@ pub fn init(
 
     ctx.swapchain_pool = try .init(ctx.gpa, config.max_swapchain_count);
     errdefer ctx.swapchain_pool.deinit(ctx.gpa);
+    ctx.shader_pool = try .init(ctx.gpa, config.max_shader_count);
+    errdefer ctx.shader_pool.deinit(ctx.gpa);
+    ctx.graphics_pipeline_pool = try .init(ctx.gpa, config.max_graphics_pipeline_count);
+    errdefer ctx.graphics_pipeline_pool.deinit(ctx.gpa);
 
     return .{
         .ptr = ctx,
@@ -296,6 +300,8 @@ pub fn deinit(rhi_ctx: rhi.Context) void {
     ctx.acquire_semaphore_depot.deinit();
 
     ctx.swapchain_pool.deinit(ctx.gpa);
+    ctx.shader_pool.deinit(ctx.gpa);
+    ctx.graphics_pipeline_pool.deinit(ctx.gpa);
 
     // NOTE deviceWaitIdle guarantees nothing is in use
     // ctx.texture_allocator.sweep(std.math.maxInt(u64));
@@ -630,6 +636,207 @@ fn getSwapchainImageCount(capabilities: vk.SurfaceCapabilitiesKHR) u32 {
     var count = @max(capabilities.min_image_count, 2); // avoid having any extras, minimize delays
     if (capabilities.max_image_count > 0) count = @min(count, capabilities.max_image_count);
     return count;
+}
+
+fn createShader(
+    ptr: *anyopaque,
+    create_info: rhi.ShaderCreateInfo,
+) rhi.Context.Error!rhi.Shader {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    std.debug.assert(@intFromPtr(create_info.src.ptr) % 4 == 0); // SPIR-V alignment requirement
+    const shader_handle = try ctx.shader_pool.acquire();
+    errdefer ctx.shader_pool.release(shader_handle);
+    const shader = ctx.shader_pool.get(shader_handle);
+    shader.* = .{
+        .module = ctx.device.createShaderModule(&.{
+            .code_size = @sizeOf(u32) * create_info.src.len,
+            .p_code = @ptrCast(@alignCast(create_info.src.ptr)),
+        }, null) catch |e| return asContextError(e),
+    };
+    return shader_handle;
+}
+
+fn destroyShader(
+    ptr: *anyopaque,
+    shader_handle: rhi.Shader,
+) void {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    const shader = ctx.shader_pool.get(shader_handle);
+    ctx.device.destroyShaderModule(shader.module, null);
+    ctx.shader_pool.release(shader_handle);
+}
+
+fn createGraphicsPipeline(
+    ptr: *anyopaque,
+    create_info: rhi.GraphicsPipelineCreateInfo,
+) rhi.Context.Error!rhi.GraphicsPipeline {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    const pipeline_handle = try ctx.graphics_pipeline_pool.acquire();
+    errdefer ctx.graphics_pipeline_pool.release(pipeline_handle);
+    const pipeline = ctx.graphics_pipeline_pool.get(pipeline_handle);
+
+    // TODO handle fragment-shader-free pipelines
+    std.debug.assert(create_info.fragment_shader != null);
+
+    const vertex_shader = ctx.shader_pool.get(create_info.vertex_shader);
+    const fragment_shader = ctx.shader_pool.get(create_info.fragment_shader.?);
+    const shader_stages = [_]vk.PipelineShaderStageCreateInfo{ .{
+        .stage = .{ .vertex = true },
+        .module = vertex_shader.module,
+        .p_name = "main",
+    }, .{
+        .stage = .{ .fragment = true },
+        .module = fragment_shader.module,
+        .p_name = "main",
+    } };
+
+    const dynamic_states = [_]vk.DynamicState{
+        .viewport,
+        .scissor,
+        .depth_bias,
+        .blend_constants,
+        .stencil_compare_mask,
+        .stencil_write_mask,
+        .stencil_reference,
+        .cull_mode,
+        .front_face,
+        .primitive_topology,
+        .depth_test_enable,
+        .depth_write_enable,
+        .depth_compare_op,
+        .depth_bounds_test_enable,
+        .stencil_test_enable,
+        .stencil_op,
+        .depth_bias_enable,
+        .primitive_restart_enable,
+    };
+
+    var arena_impl: std.heap.ArenaAllocator = .init(ctx.gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const color_attachment_formats = try arena.alloc(
+        vk.Format,
+        create_info.color_attachments.len,
+    );
+    const color_blend_attachments = try arena.alloc(
+        vk.PipelineColorBlendAttachmentState,
+        create_info.color_attachments.len,
+    );
+    for (create_info.color_attachments, 0..) |color_attachment, i| {
+        color_attachment_formats[i] = vulkanFormat(color_attachment.format);
+        var cba = std.mem.zeroes(vk.PipelineColorBlendAttachmentState);
+        cba.color_write_mask = vulkanColorWriteMask(color_attachment.color_write_mask);
+        if (color_attachment.blend_state) |blend_state| {
+            cba.blend_enable = .true;
+            cba.src_color_blend_factor = vulkanBlendFactor(blend_state.src_color_blend_factor);
+            cba.dst_color_blend_factor = vulkanBlendFactor(blend_state.dst_color_blend_factor);
+            cba.color_blend_op = vulkanBlendOp(blend_state.color_blend_op);
+            cba.src_alpha_blend_factor = vulkanBlendFactor(blend_state.src_alpha_blend_factor);
+            cba.dst_alpha_blend_factor = vulkanBlendFactor(blend_state.dst_alpha_blend_factor);
+            cba.alpha_blend_op = vulkanBlendOp(blend_state.alpha_blend_op);
+        }
+        color_blend_attachments[i] = cba;
+    }
+
+    const dynamic_rendering: vk.PipelineRenderingCreateInfo = .{
+        .color_attachment_count = @intCast(color_attachment_formats.len),
+        .p_color_attachment_formats = if (color_attachment_formats.len > 0) @ptrCast(&color_attachment_formats[0]) else null,
+        .depth_attachment_format = if (create_info.depth_attachment_format) |format| vulkanFormat(format) else .undefined,
+        .stencil_attachment_format = if (create_info.stencil_attachment_format) |format| vulkanFormat(format) else .undefined,
+        .view_mask = 0, // multiview is not supported
+    };
+
+    const pipeline_create_info: vk.GraphicsPipelineCreateInfo = .{
+        .stage_count = @intCast(shader_stages.len),
+        .p_stages = @ptrCast(&shader_stages[0]),
+        .p_vertex_input_state = &.{}, // not supported
+        .p_input_assembly_state = &.{
+            .topology = .triangle_list,
+            .primitive_restart_enable = .false,
+        },
+        .p_viewport_state = &.{
+            .viewport_count = 1, // multiple viewports are not supported
+            .scissor_count = 1, // multiple viewports are not supported
+        },
+        .p_rasterization_state = &.{
+            .depth_clamp_enable = .false, // depth clamp not supported
+            .rasterizer_discard_enable = .false,
+            .polygon_mode = vulkanPolygonMode(create_info.polygon_mode),
+            .line_width = 1.0,
+            .cull_mode = .{ .back = true },
+            .front_face = .counter_clockwise,
+            .depth_bias_enable = .false,
+            .depth_bias_constant_factor = 0.0,
+            .depth_bias_clamp = 0.0,
+            .depth_bias_slope_factor = 0.0,
+        },
+        .p_multisample_state = &.{
+            .rasterization_samples = vulkanSampleCount(create_info.multisample.sample_count),
+            .sample_shading_enable = .false, // sample shading not supported
+            .min_sample_shading = 1.0, // sample shading not supported
+            .p_sample_mask = null, // sample mask not supported
+            .alpha_to_coverage_enable = if (create_info.multisample.enable_alpha_to_coverage) .true else .false,
+            .alpha_to_one_enable = .false, // alpha to one not supported
+        },
+        .p_depth_stencil_state = &.{
+            .depth_test_enable = .false,
+            .depth_write_enable = .false,
+            .depth_compare_op = .never,
+            .depth_bounds_test_enable = .false, // depth boudns not supported
+            .stencil_test_enable = .false,
+            .front = std.mem.zeroes(vk.StencilOpState),
+            .back = std.mem.zeroes(vk.StencilOpState),
+            .min_depth_bounds = 0.0, // depth boudns not supported
+            .max_depth_bounds = 0.0, // depth boudns not supported
+        },
+        .p_color_blend_state = &.{
+            .logic_op_enable = .false, // logic op is not supported
+            .logic_op = .clear, // logic op is not supported
+            .attachment_count = @intCast(color_blend_attachments.len),
+            .p_attachments = if (color_blend_attachments.len > 0) @ptrCast(&color_blend_attachments[0]) else null,
+            .blend_constants = @splat(1.0),
+        },
+        .p_dynamic_state = &.{
+            .dynamic_state_count = @intCast(dynamic_states.len),
+            .p_dynamic_states = &dynamic_states,
+        },
+        .layout = ctx.pipeline_layout,
+        .render_pass = .null, // dynamic rendering
+        .subpass = 0,
+        .base_pipeline_handle = .null,
+        .base_pipeline_index = -1,
+        .p_next = &dynamic_rendering,
+    };
+
+    var pipelines: [1]vk.Pipeline = undefined;
+    _ = ctx.device.createGraphicsPipelines(
+        .null,
+        &.{pipeline_create_info},
+        null,
+        &pipelines,
+    ) catch |e| return asContextError(e);
+
+    pipeline.* = .{
+        .pipeline = pipelines[0],
+    };
+
+    ctx.deferred_destruction_counter += 1;
+    try ctx.deferred_destruction_queue.ensureUnusedCapacity(
+        ctx.gpa,
+        ctx.deferred_destruction_counter,
+    );
+
+    return pipeline_handle;
+}
+
+fn queueDestroyGraphicsPipeline(ptr: *anyopaque, pipeline_handle: rhi.GraphicsPipeline) void {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    ctx.deferred_destruction_queue.appendAssumeCapacity(.{
+        .object = .{ .graphics_pipeline_handle = pipeline_handle },
+        .semaphore_value = ctx.graphics_queue.value,
+    });
+    ctx.deferred_destruction_counter -= 1;
 }
 
 fn initInstance(
@@ -1325,7 +1532,7 @@ fn vulkanSampleCount(sample_count: rhi.SampleCount) vk.SampleCountFlags {
     };
 }
 
-fn vulkanStage(stage: rhi.Stage) vk.ShaderStageFlags {
+fn vulkanStage(stage: rhi.ShaderStage) vk.ShaderStageFlags {
     return switch (stage) {
         .vertex => .{ .vertex = true },
         .fragment => .{ .fragment = true },
