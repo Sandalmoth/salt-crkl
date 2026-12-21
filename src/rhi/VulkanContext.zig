@@ -8,6 +8,7 @@ const log = std.log.scoped(.rhi_vulkan);
 const Context = @This();
 
 const SlotPool = @import("SlotPool.zig");
+const HandlePool = @import("handle_pool.zig").HandlePool;
 const OffsetAllocator = @import("OffsetAllocator.zig").Allocator;
 const OffsetAllocation = @import("OffsetAllocator.zig").Allocation;
 
@@ -28,12 +29,12 @@ pub const Config = struct {
     tmp_size: usize = 32 * 1024 * 1024,
     upload_staging_size: usize = 256 * 1024 * 1024,
     download_staging_size: usize = 64 * 1024 * 1024,
-    max_view_count: usize = 256 * 1024,
-    max_sampler_count: usize = 1024,
-    max_graphics_pipeline_count: usize = 1024,
-    max_compute_pipeline_count: usize = 1024,
-    max_shader_count: usize = 1024,
-    max_swapchain_count: usize = 32,
+    max_view_count: u32 = 256 * 1024,
+    max_sampler_count: u32 = 1024,
+    max_graphics_pipeline_count: u32 = 1024,
+    max_compute_pipeline_count: u32 = 1024,
+    max_shader_count: u32 = 1024,
+    max_swapchain_count: u32 = 32,
     enable_debug: bool = @import("builtin").mode == .debug,
     enable_validation: bool = @import("builtin").mode == .debug,
 };
@@ -98,9 +99,9 @@ const device_features_1_3 = vk.PhysicalDeviceVulkan13Features{
 };
 
 const vtable: rhi.Context.VTable = .{
-    .createSwapchain = undefined,
-    .destroySwapchain = undefined,
-    .acquireSwapchain = undefined,
+    .createSwapchain = createSwapchain,
+    .destroySwapchain = destroySwapchain,
+    .acquireSwapchain = acquireSwapchain,
     .createTexture = undefined,
     .createSampler = undefined,
     .createShader = undefined,
@@ -120,7 +121,7 @@ const vtable: rhi.Context.VTable = .{
     .wait = undefined,
 };
 
-const Texture = struct {
+const Image = struct {
     image: vk.Image,
     memory: union(enum) {
         slab: struct {
@@ -147,6 +148,7 @@ const Swapchain = struct {
     image_index: ?u32, // null if not acquired
     acquire_semaphore: vk.Semaphore,
     must_recreate: bool,
+    size: [2]u32,
 };
 
 const Shader = struct {
@@ -209,20 +211,13 @@ upload_allocator: StagingAllocator,
 download_allocator: StagingAllocator,
 tmp_allocator: StreamingAllocator,
 
-textures: []Texture,
-// note that textures are (basically) views, hence use view_slots
-views: []View,
-view_slots: SlotPool,
-graphics_pipelines: []GraphicsPipeline,
-graphics_pipeline_slots: SlotPool,
-samplers: []Sampler,
-sampler_slots: SlotPool,
-compute_pipelines: []ComputePipeline,
-compute_pipeline_slots: SlotPool,
-shaders: []Shader,
-shader_slots: SlotPool,
-swapchains: []Swapchain,
-swapchain_slots: SlotPool,
+image_pool: std.heap.MemoryPool(Image),
+view_pool: HandlePool(rhi.View, View),
+sampler_pool: HandlePool(rhi.Sampler, Sampler),
+graphics_pipeline_pool: HandlePool(rhi.GraphicsPipeline, GraphicsPipeline),
+compute_pipeline_pool: HandlePool(rhi.ComputePipeline, ComputePipeline),
+shader_pool: HandlePool(rhi.Shader, Shader),
+swapchain_pool: HandlePool(rhi.Swapchain, Swapchain),
 
 pub fn init(
     gpa: std.mem.Allocator,
@@ -270,6 +265,9 @@ pub fn init(
     ctx.tmp_allocator = try .init(ctx);
     errdefer ctx.tmp_allocator.deinit();
 
+    ctx.swapchain_pool = try .init(ctx.gpa, config.max_swapchain_count);
+    errdefer ctx.swapchain_pool.deinit(ctx.gpa);
+
     return .{
         .ptr = ctx,
         .vtable = &Context.vtable,
@@ -297,6 +295,8 @@ pub fn deinit(rhi_ctx: rhi.Context) void {
     }
     ctx.acquire_semaphore_depot.deinit();
 
+    ctx.swapchain_pool.deinit(ctx.gpa);
+
     // NOTE deviceWaitIdle guarantees nothing is in use
     // ctx.texture_allocator.sweep(std.math.maxInt(u64));
     // ctx.tmp_allocator.sweep(std.math.maxInt(u64)); // not actually needed
@@ -319,6 +319,317 @@ pub fn deinit(rhi_ctx: rhi.Context) void {
     ctx.deinitInstance();
 
     ctx.gpa.destroy(ctx);
+}
+
+fn createSwapchain(
+    ptr: *anyopaque,
+    create_info: rhi.SwapchainCreateInfo,
+) rhi.Context.Error!rhi.Swapchain {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    const swapchain_handle = try ctx.swapchain_pool.acquire();
+    errdefer ctx.swapchain_pool.release(swapchain_handle);
+    const swapchain = ctx.swapchain_pool.get(swapchain_handle);
+
+    const surface = try ctx.platform.createWindowSurface(ctx.instance.handle, create_info.window);
+    errdefer ctx.instance.destroySurfaceKHR(surface, null);
+
+    swapchain.* = Swapchain{
+        .surface = surface,
+        .window = create_info.window,
+        .swapchain = .null,
+        .images = &.{},
+        .views = &.{},
+        .release_semaphores = &.{},
+        .image_index = null,
+        .acquire_semaphore = .null,
+        .must_recreate = true,
+        .size = undefined,
+    };
+
+    return swapchain_handle;
+}
+
+fn destroySwapchain(ptr: *anyopaque, swapchain_handle: rhi.Swapchain) void {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    const swapchain = ctx.swapchain_pool.get(swapchain_handle);
+
+    // needs idle to make sure it's not in use since we can't wait on present
+    ctx.device.deviceWaitIdle() catch |e| {
+        log.warn("Failed deviceWaitIdle in destroySwapchain: {}", .{e});
+        return; // cleanup will be difficult in this case, just leak the memory for now (FIXME?)
+    };
+
+    if (swapchain.swapchain != .null) {
+        for (0..swapchain.images.len) |i| {
+            ctx.device.destroySemaphore(swapchain.release_semaphores[i], null);
+            ctx.device.destroyImageView(swapchain.views[i], null);
+        }
+        ctx.device.destroySwapchainKHR(swapchain.swapchain, null);
+        ctx.gpa.free(swapchain.release_semaphores);
+        ctx.gpa.free(swapchain.views);
+        ctx.gpa.free(swapchain.images);
+    }
+
+    ctx.instance.destroySurfaceKHR(swapchain.surface, null);
+
+    ctx.swapchain_pool.release(swapchain_handle);
+}
+
+fn acquireSwapchain(
+    ptr: *anyopaque,
+    swapchain_handle: rhi.Swapchain,
+    timeout: u64,
+) rhi.Context.Error!?[2]u32 {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    const swapchain = ctx.swapchain_pool.get(swapchain_handle);
+
+    std.debug.print("{}\n", .{try ctx.platform.getFramebufferSize(swapchain.window)});
+
+    std.debug.assert(swapchain.image_index == null);
+
+    const framebuffer_size = try ctx.platform.getFramebufferSize(swapchain.window);
+    if (swapchain.must_recreate or swapchain.swapchain == .null or
+        swapchain.size[0] != framebuffer_size.width or
+        swapchain.size[1] != framebuffer_size.height)
+    {
+        ctx.recreateSwapchain(swapchain) catch |e| {
+            if (e == error.Minimized) return null;
+            return asContextError(e);
+        };
+    }
+
+    const acquire_semaphore = ctx.acquire_semaphore_depot.pop(
+        ctx.device.getSemaphoreCounterValue(ctx.graphics_queue.semaphore) catch |e| {
+            return asContextError(e);
+        },
+    ) orelse blk: {
+        try ctx.acquire_semaphore_depot.addCapacity();
+        break :blk ctx.device.createSemaphore(&.{}, null) catch return null;
+    };
+    // NOTE the acquire semaphore is returned to the depot if we fail to acquire
+
+    const result = ctx.device.acquireNextImageKHR(
+        swapchain.swapchain,
+        timeout,
+        acquire_semaphore,
+        .null,
+    ) catch |e| switch (e) {
+        error.OutOfDateKHR => vk.DeviceWrapper.AcquireNextImageKHRResult{
+            .result = .error_out_of_date_khr,
+            .image_index = undefined,
+        },
+        else => {
+            ctx.acquire_semaphore_depot.pushAssumeCapacity(acquire_semaphore, 0);
+            return asContextError(e);
+        },
+    };
+    switch (result.result) {
+        .suboptimal_khr, .error_out_of_date_khr => swapchain.must_recreate = true,
+        else => {},
+    }
+    switch (result.result) {
+        .success, .suboptimal_khr => {
+            swapchain.image_index = result.image_index;
+            swapchain.acquire_semaphore = acquire_semaphore;
+        },
+        .timeout, .not_ready, .error_out_of_date_khr => {
+            ctx.acquire_semaphore_depot.pushAssumeCapacity(acquire_semaphore, 0);
+        },
+        else => unreachable,
+    }
+
+    if (swapchain.image_index != null) {
+        return swapchain.size;
+    } else {
+        return null;
+    }
+}
+
+fn recreateSwapchain(ctx: *Context, swapchain: *Swapchain) !void {
+    try ctx.device.deviceWaitIdle();
+
+    var arena_impl = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer _ = arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const capabilities = try ctx.instance.getPhysicalDeviceSurfaceCapabilitiesKHR(
+        ctx.physical_device,
+        swapchain.surface,
+    );
+    const formats = try ctx.instance.getPhysicalDeviceSurfaceFormatsAllocKHR(
+        ctx.physical_device,
+        swapchain.surface,
+        arena,
+    );
+    const present_modes = try ctx.instance.getPhysicalDeviceSurfacePresentModesAllocKHR(
+        ctx.physical_device,
+        swapchain.surface,
+        arena,
+    );
+
+    log.debug("(re)creating swapchain", .{});
+    const format = pickSwapchainFormat(.sdr, formats) orelse formats[0];
+    log.debug("- format:       {} {}", .{ format.format, format.color_space });
+    const present_mode = pickSwapchainPresentMode(.fifo, present_modes) orelse .fifo_khr;
+    log.debug("- present_mode: {}", .{present_mode});
+    const extent = try getSwapchainExtent(ctx.platform, capabilities, swapchain.window);
+    log.debug("- extent:       {}", .{extent});
+    const count = getSwapchainImageCount(capabilities);
+    log.debug("- image count:  {}", .{count});
+
+    swapchain.size = .{ extent.width, extent.height };
+    const old_swapchain = swapchain.swapchain;
+
+    var create_info = vk.SwapchainCreateInfoKHR{
+        .surface = swapchain.surface,
+        .min_image_count = count,
+        .image_format = format.format,
+        .image_color_space = format.color_space,
+        .image_extent = extent,
+        .image_array_layers = 1,
+        .image_usage = .{
+            .color_attachment = true,
+            .transfer_dst = capabilities.supported_usage_flags.transfer_dst,
+        },
+        .image_sharing_mode = if (ctx.queue_family_indices.len == 1) .exclusive else .concurrent,
+        .p_queue_family_indices = @ptrCast(ctx.queue_family_indices),
+        .queue_family_index_count = @intCast(ctx.queue_family_indices.len),
+        .pre_transform = capabilities.current_transform,
+        .composite_alpha = .{ .opaque_khr = true },
+        .present_mode = present_mode,
+        .clipped = .true,
+        .old_swapchain = old_swapchain,
+    };
+    swapchain.swapchain = try ctx.device.createSwapchainKHR(
+        &create_info,
+        null,
+    );
+    errdefer ctx.device.destroySwapchainKHR(swapchain.swapchain, null);
+
+    if (old_swapchain != .null) {
+        for (0..swapchain.images.len) |i| {
+            ctx.device.destroySemaphore(swapchain.release_semaphores[i], null);
+            ctx.device.destroyImageView(swapchain.views[i], null);
+        }
+        ctx.device.destroySwapchainKHR(old_swapchain, null);
+        ctx.gpa.free(swapchain.release_semaphores);
+        ctx.gpa.free(swapchain.views);
+        ctx.gpa.free(swapchain.images);
+    }
+
+    swapchain.images = try ctx.device.getSwapchainImagesAllocKHR(
+        swapchain.swapchain,
+        ctx.gpa,
+    );
+    errdefer ctx.gpa.free(swapchain.images);
+    std.debug.assert(swapchain.images.len == count);
+
+    swapchain.views = try ctx.gpa.alloc(vk.ImageView, count);
+    errdefer ctx.gpa.free(swapchain.views);
+    for (swapchain.images, 0..) |image, i| {
+        const view_create_info = vk.ImageViewCreateInfo{
+            .image = image,
+            .view_type = .@"2d",
+            .format = format.format,
+            .components = .{ .r = .identity, .g = .identity, .b = .identity, .a = .identity },
+            .subresource_range = .{
+                .aspect_mask = .{ .color = true },
+                .base_mip_level = 0,
+                .level_count = 1,
+                .base_array_layer = 0,
+                .layer_count = 1,
+            },
+        };
+        swapchain.views[i] = ctx.device.createImageView(&view_create_info, null) catch |e| {
+            // cleanup pattern
+            var j = i;
+            while (j > 0) : (j -= 1) ctx.device.destroyImageView(swapchain.views[j - 1], null);
+            return e;
+        };
+    }
+
+    swapchain.release_semaphores = try ctx.gpa.alloc(vk.Semaphore, count);
+    errdefer ctx.gpa.free(swapchain.release_semaphores);
+    for (0..count) |i| {
+        swapchain.release_semaphores[i] = ctx.device.createSemaphore(&.{}, null) catch |e| {
+            var j = i;
+            while (j > 0) : (j -= 1) ctx.device.destroySemaphore(swapchain.release_semaphores[j - 1], null);
+            return e;
+        };
+    }
+
+    swapchain.must_recreate = false;
+
+    // TODO recreate the graphics pipeline (if null or the format is changed)
+}
+
+fn pickSwapchainFormat(
+    swapchain_composition: rhi.Composition,
+    available_formats: []vk.SurfaceFormatKHR,
+) ?vk.SurfaceFormatKHR {
+    std.debug.assert(available_formats.len > 0);
+
+    const requested_formats: []const vk.SurfaceFormatKHR = switch (swapchain_composition) {
+        .sdr => &.{
+            .{ .format = .b8g8r8a8_srgb, .color_space = .srgb_nonlinear_khr },
+            .{ .format = .r8g8b8a8_srgb, .color_space = .srgb_nonlinear_khr },
+        },
+    };
+
+    for (requested_formats) |req| {
+        for (available_formats) |ava| {
+            if (std.meta.eql(req, ava)) return req;
+        }
+    }
+
+    log.warn("None of the requested swapchain surface formats were found", .{});
+    return null;
+}
+
+fn pickSwapchainPresentMode(
+    present_mode: rhi.PresentMode,
+    available_modes: []vk.PresentModeKHR,
+) ?vk.PresentModeKHR {
+    const requested_mode: vk.PresentModeKHR = switch (present_mode) {
+        .fifo => .fifo_khr,
+        .mailbox => .mailbox_khr,
+    };
+
+    for (available_modes) |ava| {
+        if (requested_mode == ava) return requested_mode;
+    }
+    return null;
+}
+
+fn getSwapchainExtent(
+    platform: Platform,
+    capabilities: vk.SurfaceCapabilitiesKHR,
+    window: rhi.Window,
+) !vk.Extent2D {
+    if (capabilities.current_extent.width != 0xFFFFFFFF and
+        capabilities.current_extent.height != 0xFFFFFFFF)
+    {
+        return capabilities.current_extent;
+    }
+    var extent = try platform.getFramebufferSize(window);
+    if (extent.width == 0 and extent.height == 0) return error.Minimized;
+    extent.width = std.math.clamp(
+        extent.width,
+        capabilities.min_image_extent.width,
+        capabilities.max_image_extent.width,
+    );
+    extent.height = std.math.clamp(
+        extent.height,
+        capabilities.min_image_extent.height,
+        capabilities.max_image_extent.height,
+    );
+    return extent;
+}
+
+fn getSwapchainImageCount(capabilities: vk.SurfaceCapabilitiesKHR) u32 {
+    var count = @max(capabilities.min_image_count, 2); // avoid having any extras, minimize delays
+    if (capabilities.max_image_count > 0) count = @min(count, capabilities.max_image_count);
+    return count;
 }
 
 fn initInstance(

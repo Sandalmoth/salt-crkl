@@ -43,8 +43,8 @@ pub fn main() !void {
     }, window);
     defer rhi.Vulkan.deinit(ctx);
 
-    // const swapchain = try ctx.createSwapchain(.{ .window = window });
-    // defer ctx.destroySwapchain(swapchain);
+    const swapchain = try ctx.createSwapchain(.{ .window = window });
+    defer ctx.destroySwapchain(swapchain);
 
     // // _ = try ctx.acquireSwapchain(swapchain, 200_000_000);
 

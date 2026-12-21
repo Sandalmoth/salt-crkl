@@ -60,8 +60,8 @@ pub const TextureCreateInfo = struct {
     name: [:0]const u8 = &.{},
 };
 
-pub const Texture = enum(u64) {
-    nil = 0,
+pub const Texture = enum(u32) {
+    nil = ~@as(u32, 0),
     _,
 
     pub fn view(texture: Texture) View {
@@ -81,18 +81,12 @@ pub const ViewCreateInfo = struct {
     name: [:0]const u8 = &.{},
 };
 
-pub const View = enum(u64) {
-    const Detail = packed struct(u64) {
-        meta: u44,
-        addr: u20,
-    };
-
-    nil = 0,
+pub const View = enum(u32) {
+    nil = ~@as(u32, 0),
     _,
 
     pub fn addr(view: View) u20 {
-        const detail: Detail = @bitCast(view);
-        return detail.addr;
+        return @backingInt(view) & ((1 << 20) - 1);
     }
 };
 
@@ -111,18 +105,12 @@ pub const SamplerCreateInfo = struct {
     name: [:0]const u8 = &.{},
 };
 
-pub const Sampler = enum(u64) {
-    const Detail = packed struct(u64) {
-        meta: u54,
-        addr: u10,
-    };
-
-    nil = 0,
+pub const Sampler = enum(u32) {
+    nil = ~@as(u32, 0),
     _,
 
     pub fn addr(sampler: Sampler) u10 {
-        const detail: Detail = @bitCast(sampler);
-        return detail.addr;
+        return @backingInt(sampler) & ((1 << 10) - 1);
     }
 };
 
@@ -137,7 +125,7 @@ pub const GraphicsPipelineCreateInfo = struct {
     name: [:0]const u8 = &.{},
 };
 
-pub const GraphicsPipeline = enum(u64) { nil = 0, _ };
+pub const GraphicsPipeline = enum(u32) { nil = ~@as(u32, 0), _ };
 
 pub const ComputePipelineCreateInfo = struct {
     shader: *const Shader,
@@ -145,7 +133,7 @@ pub const ComputePipelineCreateInfo = struct {
     name: [:0]const u8 = &.{},
 };
 
-pub const ComputePipeline = enum(u64) { nil = 0, _ };
+pub const ComputePipeline = enum(u32) { nil = ~@as(u32, 0), _ };
 
 pub const SwapchainCreateInfo = struct {
     name: [:0]const u8 = &.{},
@@ -154,7 +142,7 @@ pub const SwapchainCreateInfo = struct {
     composition: Composition = .sdr,
 };
 
-pub const Swapchain = enum(u64) { nil = 0, _ };
+pub const Swapchain = enum(u32) { nil = ~@as(u32, 0), _ };
 
 pub const ShaderCreateInfo = struct {
     stage: ShaderStage,
@@ -162,7 +150,7 @@ pub const ShaderCreateInfo = struct {
     name: [:0]const u8 = &.{},
 };
 
-pub const Shader = enum(u64) { nil = 0, _ };
+pub const Shader = enum(u32) { nil = ~@as(u32, 0), _ };
 
 pub const MultisampleState = struct {
     sample_count: SampleCount = .count_1,
@@ -523,6 +511,7 @@ pub const Context = struct {
         OutOfMemory,
         OutOfDeviceMemory,
         Unsupported,
+        Invalid,
         Timeout,
         DeviceLost,
         Unknown,
@@ -531,7 +520,7 @@ pub const Context = struct {
     pub const VTable = struct {
         createSwapchain: *const fn (*anyopaque, SwapchainCreateInfo) Error!Swapchain,
         destroySwapchain: *const fn (*anyopaque, Swapchain) void,
-        acquireSwapchain: *const fn (*anyopaque, Swapchain, u64) Error!bool,
+        acquireSwapchain: *const fn (*anyopaque, Swapchain, u64) Error!?[2]u32,
 
         createTexture: *const fn (*anyopaque, TextureCreateInfo, []View) Error!Texture,
         createSampler: *const fn (*anyopaque, SamplerCreateInfo) Error!Sampler,
@@ -562,6 +551,16 @@ pub const Context = struct {
 
     ptr: *anyopaque,
     vtable: *const VTable,
+
+    pub fn createSwapchain(ctx: Context, create_info: SwapchainCreateInfo) Error!Swapchain {
+        return ctx.vtable.createSwapchain(ctx.ptr, create_info);
+    }
+    pub fn destroySwapchain(ctx: Context, swapchain: Swapchain) void {
+        ctx.vtable.destroySwapchain(ctx.ptr, swapchain);
+    }
+    pub fn acquireSwapchain(ctx: Context, swapchain: Swapchain, timeout: u64) Error!?[2]u32 {
+        return ctx.vtable.acquireSwapchain(ctx.ptr, swapchain, timeout);
+    }
 };
 
 pub const CommandList = struct {
