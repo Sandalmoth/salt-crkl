@@ -93,7 +93,8 @@ pub fn main() !void {
     // });
     // defer ctx.destroyBuffer(vertex_buffer);
 
-    // const upload_allocator = ctx.stagingAllocator(.upload);
+    const upload_allocator = ctx.stagingAllocator(.upload);
+    _ = upload_allocator;
 
     // {
     //     const command_list = try ctx.acquireCommandList(arena);

@@ -573,6 +573,9 @@ pub const Context = struct {
     pub fn destroyGraphicsPipeline(ctx: Context, pipeline: GraphicsPipeline) void {
         ctx.vtable.destroyGraphicsPipeline(ctx.ptr, pipeline);
     }
+    pub fn stagingAllocator(ctx: Context, usage: StagingAllocatorUsage) std.mem.Allocator {
+        return ctx.vtable.stagingAllocator(ctx.ptr, usage);
+    }
 };
 
 pub const CommandList = struct {
