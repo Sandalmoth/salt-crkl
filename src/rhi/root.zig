@@ -14,6 +14,10 @@ pub fn DevicePointer(comptime T: type) type {
         const nil: Self = .{ .addr = .nil };
 
         addr: DeviceAddress,
+
+        fn deviceAddress(self: Self) DeviceAddress {
+            return self.addr;
+        }
     };
 }
 
@@ -29,25 +33,24 @@ pub fn DeviceSlice(comptime T: type) type {
         ptr: DevicePointer(T),
         len: u64,
 
-        pub fn at(_slice: Self, index: u64) DevicePointer(T) {
-            std.debug.assert(index < _slice.len);
-            return .{ .addr = @fromBackingInt(@backingInt(_slice.ptr.addr) + @sizeOf(T) * index) };
+        pub fn at(self: Self, index: u64) DevicePointer(T) {
+            std.debug.assert(index < self.len);
+            return .{ .addr = @fromBackingInt(@backingInt(self.ptr.addr) + @sizeOf(T) * index) };
         }
 
-        pub fn slice(_slice: Self, begin: u64, end: u64) Self {
+        pub fn slice(self: Self, begin: u64, end: u64) Self {
             std.debug.assert(begin <= end and end <= slice.len);
             return .{
-                .ptr = .{ .addr = @backingInt(_slice.ptr.addr) + @sizeOf(T) * begin },
+                .ptr = .{ .addr = @backingInt(self.ptr.addr) + @sizeOf(T) * begin },
                 .len = end - begin,
             };
         }
+
+        fn deviceAddress(self: Self) DeviceAddress {
+            return self.ptr.addr;
+        }
     };
 }
-
-// i want createTexture to look like
-// fn createTexture(create_info, []View views) Texture
-// so it returns a texture (which is a view of the whole image)
-// and then if you asked for special views, the caller provides the memory
 
 pub const TextureCreateInfo = struct {
     usage: TextureUsage,
@@ -537,7 +540,7 @@ pub const Context = struct {
         stagingAllocator: *const fn (*anyopaque, StagingAllocatorUsage) std.mem.Allocator,
         invalidate: *const fn (*anyopaque, []const u8) void, // for download staging allocator, call before reading, possibly a noop
 
-        alloc: *const fn (*anyopaque, u64) Error!DeviceAddress, // size
+        alloc: *const fn (*anyopaque, u64, u64) Error!DeviceAddress, // size, alignment
         free: *const fn (*anyopaque, DeviceAddress) void,
 
         acquireCommandList: *const fn (*anyopaque) CommandList,
@@ -581,6 +584,14 @@ pub const Context = struct {
     }
     pub fn destroyTexture(ctx: Context, texture: Texture) void {
         ctx.vtable.destroyTexture(ctx.ptr, texture);
+    }
+    pub fn alloc(ctx: Context, comptime T: type, count: usize) Error!DeviceSlice(T) {
+        std.debug.assert(@alignOf(T) <= 64); // TODO support any alignment
+        const addr = try ctx.vtable.alloc(ctx.ptr, count * @sizeOf(T), @alignOf(T));
+        return .{ .ptr = .{ .addr = addr }, .len = count };
+    }
+    pub fn free(ctx: Context, memory: anytype) void {
+        return ctx.vtable.free(ctx.ptr, memory.deviceAddress());
     }
 };
 

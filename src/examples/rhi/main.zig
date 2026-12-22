@@ -81,17 +81,10 @@ pub fn main() !void {
     }, &.{});
     defer ctx.destroyTexture(color_target);
 
-    // const index_buffer = try ctx.createBuffer(.{
-    //     .size = @sizeOf(u32) * 6,
-    //     .name = "index_buffer",
-    // });
-    // defer ctx.destroyBuffer(index_buffer);
-
-    // const vertex_buffer = try ctx.createBuffer(.{
-    //     .size = @sizeOf([3]f32) * 4,
-    //     .name = "vertex_buffer",
-    // });
-    // defer ctx.destroyBuffer(vertex_buffer);
+    const index_buffer = try ctx.alloc(u32, 6);
+    defer ctx.free(index_buffer);
+    const vertex_buffer = try ctx.alloc([4]f32, 4);
+    defer ctx.free(vertex_buffer);
 
     const upload_allocator = ctx.stagingAllocator(.upload);
     _ = upload_allocator;
