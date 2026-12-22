@@ -86,7 +86,7 @@ pub const View = enum(u32) {
     _,
 
     pub fn addr(view: View) u20 {
-        return @backingInt(view) & ((1 << 20) - 1);
+        return @intCast(@backingInt(view) & ((1 << 20) - 1));
     }
 };
 
@@ -575,6 +575,12 @@ pub const Context = struct {
     }
     pub fn stagingAllocator(ctx: Context, usage: StagingAllocatorUsage) std.mem.Allocator {
         return ctx.vtable.stagingAllocator(ctx.ptr, usage);
+    }
+    pub fn createTexture(ctx: Context, create_info: TextureCreateInfo, out_views: []View) Error!Texture {
+        return ctx.vtable.createTexture(ctx.ptr, create_info, out_views);
+    }
+    pub fn destroyTexture(ctx: Context, texture: Texture) void {
+        ctx.vtable.destroyTexture(ctx.ptr, texture);
     }
 };
 

@@ -68,18 +68,18 @@ pub fn main() !void {
     });
     defer ctx.destroyGraphicsPipeline(pipeline);
 
-    // const color_target = try ctx.createTexture(.{
-    //     .usage = .{
-    //         .attachment = true,
-    //         .sampled = true,
-    //     },
-    //     .texture_type = .texture_2d,
-    //     .mip_levels = 1,
-    //     .size = .{ 640, 480, 1 },
-    //     .format = .r8g8b8a8_srgb,
-    //     .name = "color_target",
-    // });
-    // defer ctx.destroyTexture(color_target);
+    const color_target = try ctx.createTexture(.{
+        .usage = .{
+            .attachment = true,
+            .sampled = true,
+        },
+        .texture_type = .texture_2d,
+        .mip_levels = 1,
+        .size = .{ 640, 480, 1 },
+        .format = .r8g8b8a8_srgb,
+        .name = "color_target",
+    }, &.{});
+    defer ctx.destroyTexture(color_target);
 
     // const index_buffer = try ctx.createBuffer(.{
     //     .size = @sizeOf(u32) * 6,

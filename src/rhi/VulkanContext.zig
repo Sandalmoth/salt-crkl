@@ -102,12 +102,12 @@ const vtable: rhi.Context.VTable = .{
     .createSwapchain = createSwapchain,
     .destroySwapchain = destroySwapchain,
     .acquireSwapchain = acquireSwapchain,
-    .createTexture = undefined,
+    .createTexture = createTexture,
     .createSampler = undefined,
     .createShader = createShader,
     .createGraphicsPipeline = createGraphicsPipeline,
     .createComputePipeline = undefined,
-    .destroyTexture = undefined,
+    .destroyTexture = destroyTexture,
     .destroySampler = undefined,
     .destroyShader = destroyShader,
     .destroyGraphicsPipeline = queueDestroyGraphicsPipeline,
@@ -134,6 +134,7 @@ const Image = struct {
 
 const View = struct {
     view: vk.ImageView,
+    image: *Image,
 };
 
 const Sampler = struct {};
@@ -271,6 +272,9 @@ pub fn init(
     errdefer ctx.shader_pool.deinit(ctx.gpa);
     ctx.graphics_pipeline_pool = try .init(ctx.gpa, config.max_graphics_pipeline_count);
     errdefer ctx.graphics_pipeline_pool.deinit(ctx.gpa);
+    ctx.view_pool = try .init(ctx.gpa, config.max_view_count);
+    errdefer ctx.view_pool.deinit(ctx.gpa);
+    ctx.image_pool = .empty;
 
     return .{
         .ptr = ctx,
@@ -299,6 +303,8 @@ pub fn deinit(rhi_ctx: rhi.Context) void {
     }
     ctx.acquire_semaphore_depot.deinit();
 
+    ctx.image_pool.deinit(ctx.gpa);
+    ctx.view_pool.deinit(ctx.gpa);
     ctx.swapchain_pool.deinit(ctx.gpa);
     ctx.shader_pool.deinit(ctx.gpa);
     ctx.graphics_pipeline_pool.deinit(ctx.gpa);
@@ -855,6 +861,20 @@ fn stagingAllocator(ptr: *anyopaque, usage: rhi.StagingAllocatorUsage) std.mem.A
     };
 }
 
+fn createTexture(
+    ptr: *anyopaque,
+    create_info: rhi.TextureCreateInfo,
+    out_views: []rhi.View,
+) rhi.Context.Error!rhi.Texture {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    return ctx.texture_allocator.create(create_info, out_views) catch |e| return asContextError(e);
+}
+
+fn destroyTexture(ptr: *anyopaque, texture_handle: rhi.Texture) void {
+    const ctx: *Context = @ptrCast(@alignCast(ptr));
+    ctx.texture_allocator.queueDestroy(texture_handle, ctx.graphics_queue.value);
+}
+
 fn initInstance(
     ctx: *Context,
     arena: std.mem.Allocator,
@@ -1398,13 +1418,342 @@ const BufferAllocator = struct {
 };
 
 const TextureAllocator = struct {
+    const Slab = struct {
+        const slab_size = 256 * 1024 * 1024;
+        const granularity = 64;
+
+        memory_type_index: u32,
+        allocator: OffsetAllocator,
+        memory: vk.DeviceMemory,
+    };
+
+    const Deferred = struct {
+        semaphore_value: u64,
+        texture_handle: rhi.Texture,
+    };
+
+    ctx: *Context,
+    slabs: std.ArrayList(Slab),
+    queue: std.ArrayList(Deferred),
+    counter: u32,
+
     fn init(ctx: *Context) !TextureAllocator {
-        _ = ctx;
-        return undefined;
+        return .{
+            .ctx = ctx,
+            .slabs = .empty,
+            .queue = .empty,
+            .counter = 0,
+        };
     }
 
     fn deinit(alloc: *TextureAllocator) void {
-        _ = alloc;
+        for (alloc.slabs.items) |*slab| {
+            alloc.ctx.device.freeMemory(slab.memory, null);
+            slab.allocator.deinit(alloc.ctx.gpa);
+        }
+        alloc.slabs.deinit(alloc.ctx.gpa);
+        alloc.queue.deinit(alloc.ctx.gpa);
+        alloc.* = undefined;
+    }
+
+    fn create(
+        alloc: *TextureAllocator,
+        create_info: rhi.TextureCreateInfo,
+        out_views: []rhi.View,
+    ) !rhi.Texture {
+        // TODO validation of create_info
+        std.debug.assert(create_info.views.len == out_views.len);
+
+        const multiformat: bool = blk: {
+            const base_format = create_info.format;
+            for (create_info.views) |view| {
+                if (view.format) |format| {
+                    if (format != base_format) break :blk true;
+                }
+            }
+            break :blk false;
+        };
+        const arrayview: bool = blk: {
+            if (create_info.texture_type != .texture_3d) break :blk false;
+            for (create_info.views) |view| {
+                if (view.view_type == .view_2d_array) break :blk true;
+            }
+            break :blk false;
+        };
+        const depth_stencil_format: bool = switch (create_info.format) {
+            .s8_uint,
+            .d16_unorm,
+            .d24_unorm_s8_uint,
+            .d32_sfloat,
+            .d32_sfloat_s8_uint,
+            => true,
+            else => false,
+        };
+        const color_attachment = create_info.usage.attachment and !depth_stencil_format;
+        const depth_stencil_attachment = create_info.usage.attachment and depth_stencil_format;
+
+        const image_info: vk.ImageCreateInfo = .{
+            .flags = .{
+                .mutable_format = multiformat,
+                .cube_compatible = create_info.texture_type == .texture_cube or
+                    create_info.texture_type == .texture_cube_array,
+                .@"2d_array_compatible" = arrayview,
+            },
+            .image_type = vulkanImageType(create_info.texture_type),
+            .format = vulkanFormat(create_info.format),
+            .extent = .{
+                .width = create_info.size[0],
+                .height = create_info.size[1],
+                .depth = if (create_info.texture_type == .texture_3d)
+                    create_info.size[2]
+                else
+                    1,
+            },
+            .mip_levels = create_info.mip_levels,
+            .array_layers = if (create_info.texture_type == .texture_3d)
+                1
+            else
+                create_info.size[2],
+            .samples = vulkanSampleCount(create_info.samples),
+            .tiling = .optimal,
+            .usage = .{
+                .storage = create_info.usage.storage,
+                .sampled = create_info.usage.sampled,
+                .transfer_src = create_info.usage.transfer_src,
+                .transfer_dst = create_info.usage.transfer_dst,
+                .color_attachment = color_attachment,
+                .depth_stencil_attachment = depth_stencil_attachment,
+            },
+            .sharing_mode = .exclusive,
+            .initial_layout = .undefined,
+        };
+        const vk_image = try alloc.ctx.device.createImage(&image_info, null);
+        errdefer alloc.ctx.device.destroyImage(vk_image, null);
+
+        if (alloc.ctx.config.enable_debug) {
+            try alloc.ctx.device.setDebugUtilsObjectNameEXT(&.{
+                .object_type = .image,
+                .object_handle = @backingInt(vk_image),
+                .p_object_name = create_info.name,
+            });
+        }
+
+        var dedicated_memreq: vk.MemoryDedicatedRequirements = .{
+            .prefers_dedicated_allocation = .false,
+            .requires_dedicated_allocation = .false,
+        };
+        var image_memreq: vk.MemoryRequirements2 = .{
+            .p_next = &dedicated_memreq,
+            .memory_requirements = undefined,
+        };
+        alloc.ctx.device.getImageMemoryRequirements2(&.{
+            .image = vk_image,
+        }, &image_memreq);
+        var memory_type_index: u32 = undefined;
+        var best_score: i32 = -999999;
+        const memory_types = alloc.ctx.physical_device_memory_properties.memory_types;
+        const memory_type_count = alloc.ctx.physical_device_memory_properties.memory_type_count;
+        for (memory_types[0..memory_type_count], 0..) |memory_type, i| {
+            // hard requirements
+            if (image_memreq.memory_requirements.memory_type_bits &
+                (@as(u32, 1) << @intCast(i)) == 0) continue;
+            // soft requirements
+            var score: i32 = 0;
+            if (memory_type.property_flags.device_local) score += 1;
+            if (score > best_score) {
+                best_score = score;
+                memory_type_index = @intCast(i);
+            }
+        }
+        std.debug.assert(best_score != -999999);
+
+        var image = try alloc.ctx.image_pool.create(alloc.ctx.gpa);
+        errdefer alloc.ctx.image_pool.destroy(image);
+        image.image = vk_image;
+
+        if (dedicated_memreq.requires_dedicated_allocation == .true or
+            (dedicated_memreq.prefers_dedicated_allocation == .true and
+                create_info.usage.attachment == true) or
+            image_memreq.memory_requirements.size > Slab.slab_size / 2)
+        {
+            // dedicated allocation
+            const dedicated_info: vk.MemoryDedicatedAllocateInfo = .{
+                .image = vk_image,
+            };
+            const alloc_flags: vk.MemoryAllocateFlagsInfo = .{
+                .device_mask = 0,
+                .p_next = &dedicated_info,
+            };
+            const memory = try alloc.ctx.device.allocateMemory(&.{
+                .allocation_size = image_memreq.memory_requirements.size,
+                .memory_type_index = memory_type_index,
+                .p_next = &alloc_flags,
+            }, null);
+            errdefer alloc.ctx.device.freeMemory(memory, null);
+            try alloc.ctx.device.bindImageMemory(vk_image, memory, 0);
+
+            image.memory = .{ .dedicated = memory };
+        } else {
+            // slab allocation
+            const size = if (image_memreq.memory_requirements.alignment <= Slab.granularity)
+                image_memreq.memory_requirements.size
+            else
+                image_memreq.memory_requirements.size + image_memreq.memory_requirements.alignment;
+            const suballoc = try alloc.suballocate(memory_type_index, size);
+            try alloc.ctx.device.bindImageMemory(
+                vk_image,
+                suballoc.slab.memory,
+                std.mem.alignForward(
+                    u32,
+                    suballoc.allocation.offset,
+                    @intCast(image_memreq.memory_requirements.alignment),
+                ),
+            );
+            image.memory = .{ .slab = .{
+                .allocation = suballoc.allocation,
+                .slab = suballoc.slab,
+            } };
+        }
+
+        const default_view_info: vk.ImageViewCreateInfo = .{
+            .image = vk_image,
+            .view_type = vulkanImageViewType(create_info.texture_type),
+            .format = vulkanFormat(create_info.format),
+            .components = .{ .r = .identity, .g = .identity, .b = .identity, .a = .identity },
+            .subresource_range = .{
+                .base_mip_level = 0,
+                .level_count = create_info.mip_levels,
+                .base_array_layer = 0,
+                .layer_count = create_info.size[2],
+                .aspect_mask = switch (create_info.format) {
+                    .s8_uint => .{ .stencil = true },
+                    .d16_unorm,
+                    .d24_unorm_s8_uint,
+                    .d32_sfloat,
+                    .d32_sfloat_s8_uint,
+                    => .{ .depth = true },
+                    else => .{ .color = true },
+                },
+            },
+        };
+        const default_vk_view = try alloc.ctx.device.createImageView(&default_view_info, null);
+        errdefer alloc.ctx.device.destroyImageView(default_vk_view, null);
+
+        const default_view_handle = try alloc.ctx.view_pool.acquire();
+        errdefer alloc.ctx.view_pool.release(default_view_handle);
+
+        const default_view = alloc.ctx.view_pool.get(default_view_handle);
+
+        default_view.* = .{
+            .view = default_vk_view,
+            .image = image,
+        };
+        const descriptor_image_info: vk.DescriptorImageInfo = .{
+            .sampler = .null,
+            .image_view = default_vk_view,
+            .image_layout = .shader_read_only_optimal,
+        };
+        const write_descriptor_set: vk.WriteDescriptorSet = .{
+            .dst_set = alloc.ctx.descriptor_set,
+            .dst_binding = 0,
+            .dst_array_element = default_view_handle.addr(),
+            .descriptor_count = 1,
+            .descriptor_type = .sampled_image,
+            .p_image_info = @ptrCast(&descriptor_image_info),
+        };
+        alloc.ctx.device.updateDescriptorSets(&.{write_descriptor_set}, null);
+
+        alloc.counter += 1;
+        errdefer alloc.counter -= 1;
+        try alloc.queue.ensureUnusedCapacity(alloc.ctx.gpa, alloc.counter);
+
+        // TODO create the other views
+        std.debug.assert(out_views.len == 0);
+
+        return @fromBackingInt(@backingInt(default_view_handle));
+    }
+
+    /// semaphore_value should be the value when the final use is done
+    fn queueDestroy(alloc: *TextureAllocator, texture_handle: rhi.Texture, semaphore_value: u64) void {
+        alloc.queue.appendAssumeCapacity(.{
+            .semaphore_value = semaphore_value,
+            .texture_handle = texture_handle,
+        });
+    }
+
+    fn sweep(alloc: *TextureAllocator, semaphore_value: u64) void {
+        var i = alloc.queue.items.len;
+        while (i > 0) {
+            if (semaphore_value >= alloc.queue.items[i - 1].semaphore_value) {
+                const texture = alloc.queue.items[i - 1].texture;
+                switch (texture.memory) {
+                    .slab => |suballoc| {
+                        suballoc.slab.allocator.free(suballoc.allocation);
+                    },
+                    .dedicated => |memory| {
+                        alloc.ctx.device.freeMemory(memory, null);
+                    },
+                }
+                const view: *View = @alignCast(@constCast(
+                    @fieldParentPtr("public", texture.public.default_view),
+                ));
+                // TODO non-default views
+                alloc.slots.release(view.public.device_address);
+                alloc.ctx.device.destroyImageView(view.view, null);
+                alloc.ctx.device.destroyImage(texture.image, null);
+                alloc.texture_pool.destroy(texture);
+                alloc.view_pool.destroy(view);
+                alloc.counter -= 1;
+                _ = alloc.queue.swapRemove(i - 1);
+            }
+            i -= 1;
+        }
+    }
+
+    fn suballocate(alloc: *TextureAllocator, memory_type_index: u32, size: u64) !struct {
+        allocation: OffsetAllocation,
+        slab: *Slab,
+    } {
+        const granule_size: u32 = @intCast((size + Slab.granularity - 1) / Slab.granularity);
+
+        for (alloc.slabs.items) |*slab| {
+            if (slab.memory_type_index != memory_type_index) continue;
+            const allocation = slab.allocator.allocate(granule_size) catch continue;
+            return .{
+                .allocation = allocation,
+                .slab = slab,
+            };
+        }
+
+        // no allocation possible with extant slabs, make a new one
+        const alloc_flags: vk.MemoryAllocateFlagsInfo = .{
+            .flags = .{},
+            .device_mask = 0,
+        };
+        const memory = try alloc.ctx.device.allocateMemory(&.{
+            .allocation_size = Slab.slab_size,
+            .memory_type_index = memory_type_index,
+            .p_next = &alloc_flags,
+        }, null);
+        errdefer alloc.ctx.device.freeMemory(memory, null);
+
+        const slab = try alloc.slabs.addOne(alloc.ctx.gpa);
+        errdefer _ = alloc.slabs.pop();
+        slab.* = .{
+            .memory_type_index = memory_type_index,
+            .memory = memory,
+            .allocator = try .init(
+                alloc.ctx.gpa,
+                Slab.slab_size / Slab.granularity,
+                Slab.slab_size / Slab.granularity,
+            ),
+        };
+
+        const allocation = try slab.allocator.allocate(granule_size);
+        return .{
+            .slab = slab,
+            .allocation = allocation,
+        };
     }
 };
 
