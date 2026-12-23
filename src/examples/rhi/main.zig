@@ -20,7 +20,6 @@ pub fn main() !void {
     var arena_struct: std.heap.ArenaAllocator = .init(gpa);
     defer _ = arena_struct.deinit();
     const arena = arena_struct.allocator();
-    _ = arena;
 
     try sdl.init(sdl.c.SDL_INIT_VIDEO);
     defer sdl.quit();
@@ -87,82 +86,80 @@ pub fn main() !void {
     defer ctx.free(vertex_buffer);
 
     const upload_allocator = ctx.stagingAllocator(.upload);
-    _ = upload_allocator;
 
-    // {
-    //     const command_list = try ctx.acquireCommandList(arena);
-    //     const indices = try upload_allocator.alloc(u32, 6);
-    //     // defer upload_allocator.free(indices);
-    //     indices[0..6].* = .{ 0, 1, 2, 1, 3, 2 };
-    //     command_list.bufferUpload(indices, index_buffer, 0);
+    {
+        const command_list = try ctx.acquireCommandList(arena);
+        const indices = try upload_allocator.alloc(u32, 6);
+        // defer upload_allocator.free(indices);
+        indices[0..6].* = .{ 0, 1, 2, 1, 3, 2 };
+        command_list.upload(u32, indices, index_buffer);
 
-    //     const vertices = try upload_allocator.alloc([4]f32, 4);
-    //     // defer upload_allocator.free(vertices);
-    //     vertices[0..4].* = .{
-    //         .{ 1.0, 1.0, 0.5, 0.0 },
-    //         .{ 1.0, -1.0, 0.5, 0.0 },
-    //         .{ -1.0, 1.0, 0.5, 0.0 },
-    //         .{ -1.0, -1.0, 0.5, 0.0 },
-    //     };
-    //     command_list.bufferUpload(vertices, vertex_buffer, 0);
+        const vertices = try upload_allocator.alloc([4]f32, 4);
+        // defer upload_allocator.free(vertices);
+        vertices[0..4].* = .{
+            .{ 1.0, 1.0, 0.5, 0.0 },
+            .{ 1.0, -1.0, 0.5, 0.0 },
+            .{ -1.0, 1.0, 0.5, 0.0 },
+            .{ -1.0, -1.0, 0.5, 0.0 },
+        };
+        command_list.upload([4]f32, vertices, vertex_buffer);
 
-    //     const fence = try ctx.submit(&.{command_list}, &.{});
-    //     try ctx.wait(fence, 1000_000_000);
-    // }
+        const fence = try ctx.submit(&.{command_list});
+        try ctx.wait(fence, 1000_000_000);
+    }
 
-    // main_loop: while (true) {
-    //     _ = arena_struct.reset(.retain_capacity);
+    main_loop: while (true) {
+        _ = arena_struct.reset(.retain_capacity);
 
-    //     var event: sdl.Event = undefined;
-    //     while (sdl.pollEvent(&event)) {
-    //         if (event.type == sdl.c.SDL_EVENT_QUIT) break :main_loop;
-    //         if (event.type == sdl.c.SDL_EVENT_KEY_DOWN) switch (event.key.key) {
-    //             sdl.c.SDLK_ESCAPE => break :main_loop,
-    //             else => {},
-    //         };
-    //     }
+        var event: sdl.Event = undefined;
+        while (sdl.pollEvent(&event)) {
+            if (event.type == sdl.c.SDL_EVENT_QUIT) break :main_loop;
+            if (event.type == sdl.c.SDL_EVENT_KEY_DOWN) switch (event.key.key) {
+                sdl.c.SDLK_ESCAPE => break :main_loop,
+                else => {},
+            };
+        }
 
-    //     if (!try ctx.acquireSwapchain(swapchain, 100_000_000)) continue :main_loop;
+        if ((try ctx.acquireSwapchain(swapchain, 100_000_000)) == null) continue :main_loop;
 
-    //     const command_list = try ctx.acquireCommandList(arena);
+        const command_list = try ctx.acquireCommandList(arena);
 
-    //     command_list.beginRenderPass(
-    //         &.{.{
-    //             .view = color_target.default_view,
-    //             .load_op = .clear,
-    //             .store_op = .store,
-    //             .clear_value = .float(.{ 0, 1.0, 0, 1.0 }),
-    //         }},
-    //         null,
-    //         null,
-    //         &.{},
-    //     );
-    //     command_list.bindGraphicsPipeline(pipeline, .{
-    //         .viewport = .{
-    //             .x = 0,
-    //             .y = 0,
-    //             .width = 640,
-    //             .height = 480,
-    //             .min_depth = 0,
-    //             .max_depth = 1,
-    //         },
-    //         .scissor = .{
-    //             .x = 0,
-    //             .y = 0,
-    //             .width = 640,
-    //             .height = 480,
-    //         },
-    //     });
-    //     const root_data = try command_list.pushTmp(vertex_buffer.device_address);
-    //     command_list.drawIndexed(root_data, index_buffer, 6, 1, 0);
-    //     command_list.endRenderPass();
+        //     command_list.beginRenderPass(
+        //         &.{.{
+        //             .view = color_target.default_view,
+        //             .load_op = .clear,
+        //             .store_op = .store,
+        //             .clear_value = .float(.{ 0, 1.0, 0, 1.0 }),
+        //         }},
+        //         null,
+        //         null,
+        //         &.{},
+        //     );
+        //     command_list.bindGraphicsPipeline(pipeline, .{
+        //         .viewport = .{
+        //             .x = 0,
+        //             .y = 0,
+        //             .width = 640,
+        //             .height = 480,
+        //             .min_depth = 0,
+        //             .max_depth = 1,
+        //         },
+        //         .scissor = .{
+        //             .x = 0,
+        //             .y = 0,
+        //             .width = 640,
+        //             .height = 480,
+        //         },
+        //     });
+        //     const root_data = try command_list.pushTmp(vertex_buffer.device_address);
+        //     command_list.drawIndexed(root_data, index_buffer, 6, 1, 0);
+        //     command_list.endRenderPass();
 
-    //     const fence = try ctx.submit(
-    //         &.{command_list},
-    //         &.{.{ .swapchain = swapchain, .texture = color_target }},
-    //     );
-    //     try ctx.wait(fence, 100_000_000);
-    // }
+        command_list.present(color_target.view(), swapchain);
+
+        const fence = try ctx.submit(&.{command_list});
+        try ctx.wait(fence, 100_000_000);
+    }
 
     // try command_buffer.pushConstant(vertex_buffer.device_address);
     // try command_buffer.drawIndexed(index_buffer, 6, 1);

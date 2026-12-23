@@ -543,7 +543,7 @@ pub const Context = struct {
         alloc: *const fn (*anyopaque, u64, u64) Error!DeviceAddress, // size, alignment
         free: *const fn (*anyopaque, DeviceAddress) void,
 
-        acquireCommandList: *const fn (*anyopaque) CommandList,
+        acquireCommandList: *const fn (*anyopaque, std.mem.Allocator) Error!CommandList,
         submit: *const fn (*anyopaque, []const CommandList) Error!Fence,
 
         wait: *const fn (*anyopaque, Fence, u64) Error!void,
@@ -593,6 +593,15 @@ pub const Context = struct {
     pub fn free(ctx: Context, memory: anytype) void {
         return ctx.vtable.free(ctx.ptr, memory.deviceAddress());
     }
+    pub fn acquireCommandList(ctx: Context, arena: std.mem.Allocator) Error!CommandList {
+        return ctx.vtable.acquireCommandList(ctx.ptr, arena);
+    }
+    pub fn submit(ctx: Context, command_lists: []const CommandList) Error!Fence {
+        return ctx.vtable.submit(ctx.ptr, command_lists);
+    }
+    pub fn wait(ctx: Context, fence: Fence, timeout: u64) Error!void {
+        return ctx.vtable.wait(ctx.ptr, fence, timeout);
+    }
 };
 
 pub const CommandList = struct {
@@ -638,7 +647,7 @@ pub const CommandList = struct {
         dispatchIndirect: *const fn (*anyopaque, DeviceAddress, DeviceAddress) void, // root_data indirect_dev_addr
         endComputePass: *const fn (*anyopaque) void,
 
-        present: *const fn (*anyopaque, Texture, Swapchain) void,
+        present: *const fn (*anyopaque, View, Swapchain) void,
 
         sync: *const fn (*anyopaque, Stages, Access) void,
         // sync_texture is needed if you used a texture as a render target
@@ -651,4 +660,22 @@ pub const CommandList = struct {
 
     ptr: *anyopaque,
     vtable: *const VTable,
+
+    pub fn upload(
+        command_list: CommandList,
+        comptime T: type,
+        src: []const T,
+        dst: DeviceSlice(T),
+    ) void {
+        std.debug.assert(src.len <= dst.len);
+        command_list.vtable.upload(command_list.ptr, std.mem.sliceAsBytes(src), dst.deviceAddress());
+    }
+
+    pub fn present(
+        command_list: CommandList,
+        view: View,
+        swapchain: Swapchain,
+    ) void {
+        command_list.vtable.present(command_list.ptr, view, swapchain);
+    }
 };
