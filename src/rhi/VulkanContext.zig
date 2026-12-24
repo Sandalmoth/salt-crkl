@@ -341,7 +341,7 @@ const CommandList = struct {
     //         max_slab_size = @max(max_slab_size, std.math.ceilPowerOfTwoAssert(usize, data.len));
     //         try command_list.slabs.ensureUnusedCapacity(command_list.arena, 1);
     //         var slab: Slab = .{
-    //             .allocation = command_list.ctx.tmp_allocator.allocate(2 * max_slab_size) catch
+    //             .allocation = command_list.ctx.streaming_allocator.allocate(2 * max_slab_size) catch
     //                 return error.OutOfMemory,
     //             .cursor = 0,
     //         };
@@ -427,7 +427,7 @@ buffer_allocator: BufferAllocator,
 texture_allocator: TextureAllocator,
 upload_allocator: StagingAllocator,
 download_allocator: StagingAllocator,
-tmp_allocator: StreamingAllocator,
+streaming_allocator: StreamingAllocator,
 
 image_pool: std.heap.MemoryPool(Image),
 view_pool: HandlePool(rhi.View, View),
@@ -480,8 +480,8 @@ pub fn init(
     errdefer ctx.upload_allocator.deinit();
     ctx.download_allocator = try .init(ctx, .download);
     errdefer ctx.download_allocator.deinit();
-    ctx.tmp_allocator = try .init(ctx);
-    errdefer ctx.tmp_allocator.deinit();
+    ctx.streaming_allocator = try .init(ctx);
+    errdefer ctx.streaming_allocator.deinit();
 
     ctx.swapchain_pool = try .init(ctx.gpa, config.max_swapchain_count);
     errdefer ctx.swapchain_pool.deinit(ctx.gpa);
@@ -520,19 +520,17 @@ pub fn deinit(rhi_ctx: rhi.Context) void {
     }
     ctx.acquire_semaphore_depot.deinit();
 
+    // NOTE deviceWaitIdle guarantees nothing is in use
+    ctx.texture_allocator.sweep(std.math.maxInt(u64));
+    ctx.sweep(std.math.maxInt(u64));
+
     ctx.image_pool.deinit(ctx.gpa);
     ctx.view_pool.deinit(ctx.gpa);
     ctx.swapchain_pool.deinit(ctx.gpa);
     ctx.shader_pool.deinit(ctx.gpa);
     ctx.graphics_pipeline_pool.deinit(ctx.gpa);
 
-    // NOTE deviceWaitIdle guarantees nothing is in use
-    // ctx.texture_allocator.sweep(std.math.maxInt(u64));
-    // ctx.tmp_allocator.sweep(std.math.maxInt(u64)); // not actually needed
-    // ctx.buffer_allocator.sweep(std.math.maxInt(u64)); // not actually needed
-    // ctx.sweep(std.math.maxInt(u64));
-
-    ctx.tmp_allocator.deinit();
+    ctx.streaming_allocator.deinit();
     ctx.download_allocator.deinit();
     ctx.upload_allocator.deinit();
     ctx.texture_allocator.deinit();
@@ -1385,6 +1383,24 @@ fn getCommandPool(
     return command_pool;
 }
 
+fn sweep(ctx: *Context, semaphore_value: u64) void {
+    var i = ctx.deferred_destruction_queue.items.len;
+    while (i > 0) {
+        i -= 1;
+        const item = ctx.deferred_destruction_queue.items[i];
+        if (semaphore_value < item.semaphore_value) continue;
+
+        switch (item.object) {
+            .graphics_pipeline_handle => |pipeline_handle| {
+                const pipeline = ctx.graphics_pipeline_pool.get(pipeline_handle);
+                ctx.device.destroyPipeline(pipeline.pipeline, null);
+                ctx.graphics_pipeline_pool.release(pipeline_handle);
+            },
+        }
+        _ = ctx.deferred_destruction_queue.swapRemove(i);
+    }
+}
+
 fn initInstance(
     ctx: *Context,
     arena: std.mem.Allocator,
@@ -1965,9 +1981,8 @@ pub const BufferAllocator = struct {
                 sub.slab.allocator.free(sub.allocation);
                 _ = allocator.subs.swapRemove(j);
                 break;
-            } else {
-                i -= 1;
             }
+            i -= 1;
         }
         for (allocator.subs.items) |sub| {
             log.debug(
@@ -2390,7 +2405,6 @@ const TextureAllocator = struct {
 
         const default_view_handle = try allocator.ctx.view_pool.acquire();
         errdefer allocator.ctx.view_pool.release(default_view_handle);
-        std.debug.print("{}\n", .{default_view_handle});
 
         const default_view = allocator.ctx.view_pool.get(default_view_handle);
 
@@ -2429,14 +2443,16 @@ const TextureAllocator = struct {
             .semaphore_value = semaphore_value,
             .texture_handle = texture_handle,
         });
+        allocator.counter -= 1;
     }
 
     fn sweep(allocator: *TextureAllocator, semaphore_value: u64) void {
         var i = allocator.queue.items.len;
         while (i > 0) {
             if (semaphore_value >= allocator.queue.items[i - 1].semaphore_value) {
-                const texture = allocator.queue.items[i - 1].texture;
-                switch (texture.memory) {
+                const texture_handle = allocator.queue.items[i - 1].texture_handle;
+                const view = allocator.ctx.view_pool.get(texture_handle.view());
+                switch (view.image.memory) {
                     .slab => |suballoc| {
                         suballoc.slab.allocator.free(suballoc.allocation);
                     },
@@ -2444,16 +2460,11 @@ const TextureAllocator = struct {
                         allocator.ctx.device.freeMemory(memory, null);
                     },
                 }
-                const view: *View = @alignCast(@constCast(
-                    @fieldParentPtr("public", texture.public.default_view),
-                ));
-                // TODO non-default views
-                allocator.slots.release(view.public.device_address);
+                // TODO non-default views (linked list maybe?)
                 allocator.ctx.device.destroyImageView(view.view, null);
-                allocator.ctx.device.destroyImage(texture.image, null);
-                allocator.texture_pool.destroy(texture);
-                allocator.view_pool.destroy(view);
-                allocator.counter -= 1;
+                allocator.ctx.device.destroyImage(view.image.image, null);
+                allocator.ctx.image_pool.destroy(view.image);
+                allocator.ctx.view_pool.release(texture_handle.view());
                 _ = allocator.queue.swapRemove(i - 1);
             }
             i -= 1;

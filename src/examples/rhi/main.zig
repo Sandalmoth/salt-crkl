@@ -90,12 +90,12 @@ pub fn main() !void {
     {
         const command_list = try ctx.acquireCommandList(arena);
         const indices = try upload_allocator.alloc(u32, 6);
-        // defer upload_allocator.free(indices);
+        defer upload_allocator.free(indices);
         indices[0..6].* = .{ 0, 1, 2, 1, 3, 2 };
         command_list.upload(u32, indices, index_buffer);
 
         const vertices = try upload_allocator.alloc([4]f32, 4);
-        // defer upload_allocator.free(vertices);
+        defer upload_allocator.free(vertices);
         vertices[0..4].* = .{
             .{ 1.0, 1.0, 0.5, 0.0 },
             .{ 1.0, -1.0, 0.5, 0.0 },
