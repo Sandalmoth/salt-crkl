@@ -1422,6 +1422,14 @@ fn submit(
                 .draw_indexed => |command| {
                     const location = ctx.buffer_allocator.bufferOffset(@backingInt(command.index_buffer));
                     ctx.device.cmdBindIndexBuffer(command_buffer, location.buffer, location.offset, .uint32);
+                    ctx.device.cmdPushConstants(
+                        command_buffer,
+                        ctx.pipeline_layout,
+                        .{ .vertex = true, .fragment = true, .compute = true },
+                        0,
+                        @sizeOf(rhi.DeviceAddress),
+                        &command.root_data,
+                    );
                     ctx.device.cmdDrawIndexed(command_buffer, command.index_count, command.instance_count, 0, 0, 0);
                 },
                 else => log.err("command not implemented: {}", .{command_union}),
