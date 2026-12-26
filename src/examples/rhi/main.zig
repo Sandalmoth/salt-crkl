@@ -124,36 +124,35 @@ pub fn main() !void {
 
         const command_list = try ctx.acquireCommandList(arena);
 
-        //     command_list.beginRenderPass(
-        //         &.{.{
-        //             .view = color_target.default_view,
-        //             .load_op = .clear,
-        //             .store_op = .store,
-        //             .clear_value = .float(.{ 0, 1.0, 0, 1.0 }),
-        //         }},
-        //         null,
-        //         null,
-        //         &.{},
-        //     );
-        //     command_list.bindGraphicsPipeline(pipeline, .{
-        //         .viewport = .{
-        //             .x = 0,
-        //             .y = 0,
-        //             .width = 640,
-        //             .height = 480,
-        //             .min_depth = 0,
-        //             .max_depth = 1,
-        //         },
-        //         .scissor = .{
-        //             .x = 0,
-        //             .y = 0,
-        //             .width = 640,
-        //             .height = 480,
-        //         },
-        //     });
-        //     const root_data = try command_list.pushTmp(vertex_buffer.device_address);
-        //     command_list.drawIndexed(root_data, index_buffer, 6, 1, 0);
-        //     command_list.endRenderPass();
+        command_list.beginRenderPass(
+            &.{.{
+                .view = color_target.view(),
+                .load_op = .clear,
+                .store_op = .store,
+                .clear_value = .float(.{ 0, 1.0, 0, 1.0 }),
+            }},
+            null,
+            null,
+        );
+        command_list.bindGraphicsPipeline(pipeline, .{
+            .viewport = .{
+                .x = 0,
+                .y = 0,
+                .width = 640,
+                .height = 480,
+                .min_depth = 0,
+                .max_depth = 1,
+            },
+            .scissor = .{
+                .x = 0,
+                .y = 0,
+                .width = 640,
+                .height = 480,
+            },
+        });
+        const root_data = try command_list.stream(vertex_buffer.ptr.addr);
+        command_list.drawIndexed(root_data, index_buffer, 1);
+        command_list.endRenderPass();
 
         command_list.present(color_target.view(), swapchain);
 

@@ -130,6 +130,12 @@ const Image = struct {
         },
         dedicated: vk.DeviceMemory,
     },
+    size: [3]u32,
+    mip_levels: u32,
+    format: vk.Format,
+    layout: vk.ImageLayout,
+    writer: vk.PipelineStageFlags2,
+    readers: vk.PipelineStageFlags2,
 };
 
 const View = struct {
@@ -170,21 +176,21 @@ const CommandPool = struct {
 const CommandList = struct {
     const vtable: rhi.CommandList.VTable = .{
         .beginComputePass = undefined,
-        .beginRenderPass = undefined,
+        .beginRenderPass = beginRenderPass,
         .bindComputePipeline = undefined,
-        .bindGraphicsPipeline = undefined,
+        .bindGraphicsPipeline = bindGraphicsPipeline,
         .blit = undefined,
         .copy = undefined,
         .download = undefined,
         .upload = upload,
         .dispatch = undefined,
         .dispatchIndirect = undefined,
-        .drawIndexed = undefined,
+        .drawIndexed = drawIndexed,
         .drawIndexedIndirect = undefined,
         .drawIndexedIndirectCount = undefined,
         .endComputePass = undefined,
-        .endRenderPass = undefined,
-        .stream = undefined,
+        .endRenderPass = endRenderPass,
+        .stream = stream,
         .sync = undefined,
         .syncTexture = undefined,
         .present = present,
@@ -204,20 +210,21 @@ const CommandList = struct {
             stencil_attachment: ?rhi.RenderAttachment,
         },
         bind_graphics_pipeline: struct {
-            pipeline: rhi.GraphicsPipeline,
+            pipeline_handle: rhi.GraphicsPipeline,
             dynamic_state: rhi.DynamicState,
         },
-        // draw_indexed: struct {
-        //     root_data: rhi.DeviceAddress,
-        //     index_buffer: rhi.DeviceAddress,
-        //     index_count: u32,
-        //     instance_count: u32,
-        // },
+        draw_indexed: struct {
+            root_data: rhi.DeviceAddress,
+            index_buffer: rhi.DeviceAddress,
+            index_count: u32,
+            instance_count: u32,
+        },
         end_render_pass: void,
         present: struct {
             view_handle: rhi.View,
             swapchain_handle: rhi.Swapchain,
         },
+        dummy: void, // so i don't have to keep (un)commenting the else block in submit
     };
 
     const Slab = struct {
@@ -261,129 +268,120 @@ const CommandList = struct {
         };
     }
 
-    // fn beginRenderPass(
-    //     ptr: *anyopaque,
-    //     color_attachments: []const rhi.RenderAttachment,
-    //     depth_attachment: ?rhi.RenderAttachment,
-    //     stencil_attachment: ?rhi.RenderAttachment,
-    //     accesses: []rhi.RenderAccess,
-    // ) void {
-    //     const command_list: *CommandList = @ptrCast(@alignCast(ptr));
-    //     if (!command_list.valid) return;
-    //     const color_attachments_copy = command_list.arena.dupe(
-    //         rhi.RenderAttachment,
-    //         color_attachments,
-    //     ) catch |e| {
-    //         log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
-    //         command_list.valid = false;
-    //         return;
-    //     };
-    //     const accesses_copy = command_list.arena.dupe(
-    //         rhi.RenderAccess,
-    //         accesses,
-    //     ) catch |e| {
-    //         log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
-    //         command_list.valid = false;
-    //         return;
-    //     };
-    //     command_list.commands.append(command_list.arena, .{
-    //         .begin_render_pass = .{
-    //             .color_attachments = color_attachments_copy,
-    //             .depth_attachment = depth_attachment,
-    //             .stencil_attachment = stencil_attachment,
-    //             .accesses = accesses_copy,
-    //         },
-    //     }) catch |e| {
-    //         log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
-    //         command_list.valid = false;
-    //     };
-    // }
+    fn beginRenderPass(
+        ptr: *anyopaque,
+        color_attachments: []const rhi.RenderAttachment,
+        depth_attachment: ?rhi.RenderAttachment,
+        stencil_attachment: ?rhi.RenderAttachment,
+    ) void {
+        const command_list: *CommandList = @ptrCast(@alignCast(ptr));
+        if (!command_list.valid) return;
+        const color_attachments_copy = command_list.arena.dupe(
+            rhi.RenderAttachment,
+            color_attachments,
+        ) catch |e| {
+            log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
+            command_list.valid = false;
+            return;
+        };
+        command_list.commands.append(command_list.arena, .{
+            .begin_render_pass = .{
+                .color_attachments = color_attachments_copy,
+                .depth_attachment = depth_attachment,
+                .stencil_attachment = stencil_attachment,
+            },
+        }) catch |e| {
+            log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
+            command_list.valid = false;
+        };
+    }
 
-    // fn bindGraphicsPipeline(
-    //     ptr: *anyopaque,
-    //     rhi_pipeline: *const rhi.GraphicsPipeline,
-    //     dynamic_state: rhi.DynamicState,
-    // ) void {
-    //     const command_list: *CommandList = @ptrCast(@alignCast(ptr));
-    //     if (!command_list.valid) return;
-    //     const pipeline: *GraphicsPipeline = @alignCast(@constCast(
-    //         @fieldParentPtr("public", rhi_pipeline),
-    //     ));
-    //     command_list.commands.append(command_list.arena, .{
-    //         .bind_graphics_pipeline = .{
-    //             .pipeline = pipeline,
-    //             .dynamic_state = dynamic_state,
-    //         },
-    //     }) catch |e| {
-    //         log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
-    //         command_list.valid = false;
-    //     };
-    // }
+    fn bindGraphicsPipeline(
+        ptr: *anyopaque,
+        pipeline_handle: rhi.GraphicsPipeline,
+        dynamic_state: rhi.DynamicState,
+    ) void {
+        const command_list: *CommandList = @ptrCast(@alignCast(ptr));
+        if (!command_list.valid) return;
+        command_list.commands.append(command_list.arena, .{
+            .bind_graphics_pipeline = .{
+                .pipeline_handle = pipeline_handle,
+                .dynamic_state = dynamic_state,
+            },
+        }) catch |e| {
+            log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
+            command_list.valid = false;
+        };
+    }
 
-    // fn pushTmp(ptr: *anyopaque, data: []const u8) rhi.CommandList.Error!u64 {
-    //     const command_list: *CommandList = @ptrCast(@alignCast(ptr));
+    fn stream(ptr: *anyopaque, data: []const u8) rhi.CommandList.Error!rhi.DeviceAddress {
+        const command_list: *CommandList = @ptrCast(@alignCast(ptr));
 
-    //     // OPTIMIZE pack the data better to improve cache locality on gpu reads
+        // OPTIMIZE pack the data better to improve cache locality on gpu reads
 
-    //     var max_slab_size: usize = 512; // half the minimum slab size
-    //     var device_address: u64 = 0;
-    //     for (command_list.slabs.items) |*slab| {
-    //         max_slab_size = @max(max_slab_size, slab.allocation.mapped_memory.len);
-    //         const dst = std.mem.alignForward(usize, slab.cursor, 64);
-    //         if (dst + data.len <= slab.allocation.mapped_memory.len) {
-    //             device_address = slab.allocation.device_address + dst;
-    //             @memcpy(slab.allocation.mapped_memory[dst..], data);
-    //             slab.cursor += data.len;
-    //         }
-    //     }
+        var max_slab_size: usize = 512; // half the minimum slab size
+        var device_address: u64 = 0;
+        for (command_list.slabs.items) |*slab| {
+            max_slab_size = @max(max_slab_size, slab.allocation.mapped_memory.len);
+            const dst = std.mem.alignForward(usize, slab.cursor, 64);
+            if (dst + data.len <= slab.allocation.mapped_memory.len) {
+                device_address = slab.allocation.device_address + dst;
+                @memcpy(slab.allocation.mapped_memory[dst..], data);
+                slab.cursor += data.len;
+            }
+        }
 
-    //     if (device_address == 0) {
-    //         max_slab_size = @max(max_slab_size, std.math.ceilPowerOfTwoAssert(usize, data.len));
-    //         try command_list.slabs.ensureUnusedCapacity(command_list.arena, 1);
-    //         var slab: Slab = .{
-    //             .allocation = command_list.ctx.streaming_allocator.allocate(2 * max_slab_size) catch
-    //                 return error.OutOfMemory,
-    //             .cursor = 0,
-    //         };
-    //         device_address = slab.allocation.device_address;
-    //         slab.cursor += data.len;
-    //         command_list.slabs.appendAssumeCapacity(slab);
-    //     }
+        if (device_address == 0) {
+            max_slab_size = @max(max_slab_size, std.math.ceilPowerOfTwoAssert(usize, data.len));
+            try command_list.slabs.ensureUnusedCapacity(command_list.arena, 1);
+            var slab: Slab = .{
+                .allocation = command_list.ctx.streaming_allocator.allocate(
+                    2 * max_slab_size,
+                ) catch return error.OutOfMemory,
+                .cursor = 0,
+            };
+            device_address = slab.allocation.device_address;
+            slab.cursor += data.len;
+            command_list.slabs.appendAssumeCapacity(slab);
+        }
 
-    //     return device_address;
-    // }
+        return @fromBackingInt(device_address);
+    }
 
-    // fn drawIndexed(
-    //     ptr: *anyopaque,
-    //     root_data: u64,
-    //     rhi_index_buffer: *const rhi.Buffer,
-    //     index_count: u32,
-    //     instance_count: u32,
-    //     first_index: u32,
-    // ) void {
-    //     const command_list: *CommandList = @ptrCast(@alignCast(ptr));
-    //     if (!command_list.valid) return;
-    //     const index_buffer: *Buffer = @alignCast(@constCast(@fieldParentPtr("public", rhi_index_buffer)));
-    //     command_list.commands.append(command_list.arena, .{ .draw_indexed = .{
-    //         .root_data = root_data,
-    //         .index_buffer = index_buffer,
-    //         .index_count = index_count,
-    //         .instance_count = instance_count,
-    //         .first_index = first_index,
-    //     } }) catch |e| {
-    //         log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
-    //         command_list.valid = false;
-    //     };
-    // }
+    fn drawIndexed(
+        ptr: *anyopaque,
+        root_data: rhi.DeviceAddress,
+        index_buffer: rhi.DeviceAddress,
+        index_count: u32,
+        instance_count: u32,
+    ) void {
+        const command_list: *CommandList = @ptrCast(@alignCast(ptr));
+        if (!command_list.valid) return;
+        command_list.commands.append(command_list.arena, .{
+            .draw_indexed = .{
+                .root_data = root_data,
+                .index_buffer = index_buffer,
+                .index_count = index_count,
+                .instance_count = instance_count,
+            },
+        }) catch |e| {
+            log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
+            command_list.valid = false;
+        };
+    }
 
-    // fn endRenderPass(ptr: *anyopaque) void {
-    //     const command_list: *CommandList = @ptrCast(@alignCast(ptr));
-    //     if (!command_list.valid) return;
-    //     command_list.commands.append(command_list.arena, .{ .end_render_pass = {} }) catch |e| {
-    //         log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
-    //         command_list.valid = false;
-    //     };
-    // }
+    fn endRenderPass(
+        ptr: *anyopaque,
+    ) void {
+        const command_list: *CommandList = @ptrCast(@alignCast(ptr));
+        if (!command_list.valid) return;
+        command_list.commands.append(command_list.arena, .{
+            .end_render_pass = {},
+        }) catch |e| {
+            log.err("CommandList.{s} failed ({}) and is now invalid", .{ @src().fn_name, e });
+            command_list.valid = false;
+        };
+    }
 };
 
 gpa: std.mem.Allocator,
@@ -436,6 +434,9 @@ graphics_pipeline_pool: HandlePool(rhi.GraphicsPipeline, GraphicsPipeline),
 compute_pipeline_pool: HandlePool(rhi.ComputePipeline, ComputePipeline),
 shader_pool: HandlePool(rhi.Shader, Shader),
 swapchain_pool: HandlePool(rhi.Swapchain, Swapchain),
+
+writer: vk.PipelineStageFlags2,
+readers: vk.PipelineStageFlags2,
 
 pub fn init(
     gpa: std.mem.Allocator,
@@ -492,6 +493,9 @@ pub fn init(
     ctx.view_pool = try .init(ctx.gpa, config.max_view_count);
     errdefer ctx.view_pool.deinit(ctx.gpa);
     ctx.image_pool = .empty;
+
+    ctx.writer = .{};
+    ctx.readers = .{};
 
     return .{
         .ptr = ctx,
@@ -1192,6 +1196,234 @@ fn submit(
                         .view_handle = command.view_handle,
                     });
                 },
+                .begin_render_pass => |command| {
+                    var image_memory_barriers: std.ArrayList(vk.ImageMemoryBarrier2) = .empty;
+
+                    const color_attachment_infos: []vk.RenderingAttachmentInfo =
+                        if (command.color_attachments.len > 0)
+                            try arena.alloc(vk.RenderingAttachmentInfo, command.color_attachments.len)
+                        else
+                            &.{};
+                    const depth_attachment_info: ?*vk.RenderingAttachmentInfo =
+                        if (command.depth_attachment != null)
+                            try arena.create(vk.RenderingAttachmentInfo)
+                        else
+                            null;
+                    const stencil_attachment_info: ?*vk.RenderingAttachmentInfo =
+                        if (command.stencil_attachment != null)
+                            try arena.create(vk.RenderingAttachmentInfo)
+                        else
+                            null;
+
+                    var render_area_width: ?u32 = null;
+                    var render_area_height: ?u32 = null;
+
+                    for (command.color_attachments, 0..) |attachment, i| {
+                        const view = ctx.view_pool.get(attachment.view);
+                        const image = view.image;
+
+                        // also checks that all attachments are the same size
+                        if (render_area_width == null) {
+                            render_area_width = image.size[0];
+                        } else {
+                            std.debug.assert(render_area_width == image.size[0]);
+                        }
+                        if (render_area_height == null) {
+                            render_area_height = image.size[1];
+                        } else {
+                            std.debug.assert(render_area_height == image.size[1]);
+                        }
+
+                        if (image.layout != .attachment_optimal) {
+                            try image_memory_barriers.append(arena, .{
+                                // TODO narrow src
+                                .src_stage_mask = .{ .all_commands = true },
+                                .src_access_mask = .{
+                                    .memory_read = true,
+                                    .memory_write = true,
+                                },
+                                .dst_stage_mask = .{ .color_attachment_output = true },
+                                .dst_access_mask = .{
+                                    .color_attachment_read = true,
+                                    .color_attachment_write = true,
+                                },
+                                .old_layout = switch (attachment.load_op) {
+                                    .load => image.layout,
+                                    .clear, .dont_care => .undefined,
+                                },
+                                .new_layout = .attachment_optimal,
+                                .src_queue_family_index = ctx.graphics_queue.family,
+                                .dst_queue_family_index = ctx.graphics_queue.family,
+                                .image = image.image,
+                                .subresource_range = .{
+                                    .aspect_mask = .{ .color = true },
+                                    .base_mip_level = 0,
+                                    .level_count = image.mip_levels,
+                                    .base_array_layer = 0,
+                                    .layer_count = image.size[2],
+                                },
+                            });
+                            // TODO if we fail during submit, the tracking info will be damaged
+                            // how can we prevent this?
+                            image.layout = .attachment_optimal;
+                            image.writer = .{ .color_attachment_output = true };
+                            image.readers = .{};
+                        }
+
+                        color_attachment_infos[i] = .{
+                            .image_view = view.view,
+                            .image_layout = .attachment_optimal,
+                            .resolve_mode = .{},
+                            .resolve_image_layout = .undefined,
+                            .load_op = vulkanLoadOp(attachment.load_op),
+                            .store_op = vulkanStoreOp(attachment.store_op),
+                            .clear_value = if (attachment.clear_value) |clear_value|
+                                vulkanClearValue(clear_value)
+                            else
+                                undefined,
+                        };
+                    }
+                    if (command.depth_attachment) |attachment| {
+                        // TODO
+                        _ = attachment;
+                    }
+                    if (command.stencil_attachment) |attachment| {
+                        // TODO
+                        _ = attachment;
+                    }
+
+                    // for now don't allow attachment-less rendering
+                    std.debug.assert(render_area_width != null and render_area_height != null);
+
+                    ctx.device.cmdPipelineBarrier2(
+                        command_buffer,
+                        &.{
+                            .image_memory_barrier_count = @intCast(image_memory_barriers.items.len),
+                            .p_image_memory_barriers = image_memory_barriers.items.ptr,
+                        },
+                    );
+
+                    ctx.device.cmdBeginRendering(command_buffer, &.{
+                        .render_area = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{
+                            .width = render_area_width.?,
+                            .height = render_area_height.?,
+                        } },
+                        .layer_count = 1,
+                        .view_mask = 0,
+                        .color_attachment_count = @intCast(color_attachment_infos.len),
+                        .p_color_attachments = color_attachment_infos.ptr,
+                        .p_depth_attachment = depth_attachment_info,
+                        .p_stencil_attachment = stencil_attachment_info,
+                    });
+                },
+                .end_render_pass => {
+                    ctx.device.cmdEndRendering(command_buffer);
+                },
+                .bind_graphics_pipeline => |command| {
+                    // set all the dynamic state
+                    // TODO we should probably store the state in the command buffer and
+                    // only update the diff
+                    const dynamic_state = command.dynamic_state;
+                    const pipeline = ctx.graphics_pipeline_pool.get(command.pipeline_handle);
+                    ctx.device.cmdSetViewport(command_buffer, 0, &.{vulkanViewport(dynamic_state.viewport)});
+                    ctx.device.cmdSetScissor(command_buffer, 0, &.{vulkanScissor(dynamic_state.scissor)});
+                    ctx.device.cmdSetPrimitiveTopology(
+                        command_buffer,
+                        vulkanPrimitiveTopology(dynamic_state.input_assembly.primitive_topology),
+                    );
+                    ctx.device.cmdSetPrimitiveRestartEnable(
+                        command_buffer,
+                        if (dynamic_state.input_assembly.enable_primitive_restart) .true else .false,
+                    );
+                    ctx.device.cmdSetCullMode(
+                        command_buffer,
+                        vulkanCullMode(dynamic_state.rasterization.cull_mode),
+                    );
+                    ctx.device.cmdSetFrontFace(
+                        command_buffer,
+                        vulkanFrontFace(dynamic_state.rasterization.front_face),
+                    );
+                    if (dynamic_state.rasterization.depth_bias) |depth_bias| {
+                        ctx.device.cmdSetDepthBiasEnable(command_buffer, .true);
+                        ctx.device.cmdSetDepthBias(
+                            command_buffer,
+                            depth_bias.constant_factor,
+                            depth_bias.clamp,
+                            depth_bias.slope_factor,
+                        );
+                    } else {
+                        ctx.device.cmdSetDepthBiasEnable(command_buffer, .false);
+                    }
+                    if (dynamic_state.depth_stencil.depth_test) |compare_op| {
+                        ctx.device.cmdSetDepthTestEnable(command_buffer, .true);
+                        ctx.device.cmdSetDepthCompareOp(command_buffer, vulkanCompareOp(compare_op));
+                    } else {
+                        ctx.device.cmdSetDepthTestEnable(command_buffer, .false);
+                    }
+                    ctx.device.cmdSetDepthWriteEnable(
+                        command_buffer,
+                        if (dynamic_state.depth_stencil.enable_depth_write) .true else .false,
+                    );
+                    if (dynamic_state.depth_stencil.stencil_test) |stencil_test| {
+                        ctx.device.cmdSetStencilTestEnable(command_buffer, .true);
+                        const front_op_state = vulkanStencilOpState(stencil_test.front);
+                        const back_op_state = vulkanStencilOpState(stencil_test.back);
+                        ctx.device.cmdSetStencilOp(
+                            command_buffer,
+                            .{ .front = true },
+                            front_op_state.fail_op,
+                            front_op_state.pass_op,
+                            front_op_state.depth_fail_op,
+                            front_op_state.compare_op,
+                        );
+                        ctx.device.cmdSetStencilCompareMask(
+                            command_buffer,
+                            .{ .front = true },
+                            front_op_state.compare_mask,
+                        );
+                        ctx.device.cmdSetStencilWriteMask(
+                            command_buffer,
+                            .{ .front = true },
+                            front_op_state.write_mask,
+                        );
+                        ctx.device.cmdSetStencilReference(
+                            command_buffer,
+                            .{ .front = true },
+                            front_op_state.reference,
+                        );
+                        ctx.device.cmdSetStencilOp(
+                            command_buffer,
+                            .{ .back = true },
+                            back_op_state.fail_op,
+                            back_op_state.pass_op,
+                            back_op_state.depth_fail_op,
+                            back_op_state.compare_op,
+                        );
+                        ctx.device.cmdSetStencilCompareMask(
+                            command_buffer,
+                            .{ .back = true },
+                            back_op_state.compare_mask,
+                        );
+                        ctx.device.cmdSetStencilWriteMask(
+                            command_buffer,
+                            .{ .back = true },
+                            back_op_state.write_mask,
+                        );
+                        ctx.device.cmdSetStencilReference(
+                            command_buffer,
+                            .{ .back = true },
+                            back_op_state.reference,
+                        );
+                    } else {
+                        ctx.device.cmdSetStencilTestEnable(command_buffer, .false);
+                    }
+                    ctx.device.cmdBindPipeline(command_buffer, .graphics, pipeline.pipeline);
+                },
+                .draw_indexed => |command| {
+                    const location = ctx.buffer_allocator.bufferOffset(@backingInt(command.index_buffer));
+                    ctx.device.cmdBindIndexBuffer(command_buffer, location.buffer, location.offset, .uint32);
+                    ctx.device.cmdDrawIndexed(command_buffer, command.index_count, command.instance_count, 0, 0, 0);
+                },
                 else => log.err("command not implemented: {}", .{command_union}),
             }
         }
@@ -1340,6 +1572,8 @@ fn submit(
             swapchain.image_index = null;
         }
     }
+
+    // TODO queue free the temporary memory in the command lists?
 
     return @fromBackingInt(ctx.graphics_queue.value);
 }
@@ -2333,7 +2567,11 @@ const TextureAllocator = struct {
 
         var image = try allocator.ctx.image_pool.create(allocator.ctx.gpa);
         errdefer allocator.ctx.image_pool.destroy(image);
+
         image.image = vk_image;
+        image.size = create_info.size;
+        image.mip_levels = create_info.mip_levels;
+        image.format = vulkanFormat(create_info.format);
 
         if (dedicated_memreq.requires_dedicated_allocation == .true or
             (dedicated_memreq.prefers_dedicated_allocation == .true and
@@ -2378,6 +2616,10 @@ const TextureAllocator = struct {
                 .slab = suballoc.slab,
             } };
         }
+
+        image.layout = .undefined;
+        image.writer = .{};
+        image.readers = .{};
 
         const default_view_info: vk.ImageViewCreateInfo = .{
             .image = vk_image,
@@ -3089,6 +3331,87 @@ fn vulkanSamplerAddressMode(address_mode: rhi.AddressMode) vk.SamplerAddressMode
         .clamp_to_edge => .clamp_to_edge,
         .mirrored_repeat => .mirrored_repeat,
         .repeat => .repeat,
+    };
+}
+
+fn vulkanViewport(viewport: rhi.Viewport) vk.Viewport {
+    return .{
+        .x = viewport.x,
+        .y = viewport.y,
+        .width = viewport.width,
+        .height = viewport.height,
+        .min_depth = viewport.min_depth,
+        .max_depth = viewport.max_depth,
+    };
+}
+
+fn vulkanScissor(scissor: rhi.Scissor) vk.Rect2D {
+    return .{
+        .offset = .{ .x = scissor.x, .y = scissor.y },
+        .extent = .{ .width = scissor.width, .height = scissor.height },
+    };
+}
+
+fn vulkanPrimitiveTopology(primitive_topology: rhi.PrimitiveTopology) vk.PrimitiveTopology {
+    return switch (primitive_topology) {
+        .point_list => .point_list,
+        .line_list => .line_list,
+        .line_strip => .line_strip,
+        .triangle_list => .triangle_list,
+        .triangle_strip => .triangle_strip,
+        .triangle_fan => .triangle_fan,
+    };
+}
+
+fn vulkanCullMode(cull_mode: rhi.CullMode) vk.CullModeFlags {
+    return .{
+        .front = cull_mode.front,
+        .back = cull_mode.back,
+    };
+}
+
+fn vulkanFrontFace(front_face: rhi.FrontFace) vk.FrontFace {
+    return switch (front_face) {
+        .clockwise => .clockwise,
+        .counter_clockwise => .counter_clockwise,
+    };
+}
+
+fn vulkanCompareOp(compare_op: rhi.CompareOp) vk.CompareOp {
+    return switch (compare_op) {
+        .never => .never,
+        .less => .less,
+        .equal => .equal,
+        .less_or_equal => .less_or_equal,
+        .greater => .greater,
+        .not_equal => .not_equal,
+        .greater_or_equal => .greater_or_equal,
+        .always => .always,
+    };
+}
+
+fn vulkanStencilOp(stencil_op: rhi.StencilOp) vk.StencilOp {
+    return switch (stencil_op) {
+        .keep => .keep,
+        .zero => .zero,
+        .replace => .replace,
+        .increment_and_clamp => .increment_and_clamp,
+        .decrement_and_clamp => .decrement_and_clamp,
+        .invert => .invert,
+        .increment_and_wrap => .increment_and_wrap,
+        .decrement_and_wrap => .decrement_and_wrap,
+    };
+}
+
+fn vulkanStencilOpState(stencil_op_state: rhi.StencilOpState) vk.StencilOpState {
+    return .{
+        .fail_op = vulkanStencilOp(stencil_op_state.fail_op),
+        .pass_op = vulkanStencilOp(stencil_op_state.pass_op),
+        .depth_fail_op = vulkanStencilOp(stencil_op_state.depth_fail_op),
+        .compare_op = vulkanCompareOp(stencil_op_state.compare_op),
+        .compare_mask = stencil_op_state.compare_mask,
+        .write_mask = stencil_op_state.write_mask,
+        .reference = stencil_op_state.reference,
     };
 }
 

@@ -345,7 +345,7 @@ pub const BlitRegion = struct {
 };
 
 pub const RenderAttachment = struct {
-    view: *const View,
+    view: View,
     load_op: LoadOp,
     store_op: StoreOp,
     clear_value: ?ClearValue = null,
@@ -629,9 +629,9 @@ pub const CommandList = struct {
 
         // put data in a temporary buffer with lifetime equal to this command buffer
         // return a device address, replaces uniforms and "single use" streamed buffers
-        stream: *const fn (*anyopaque, []const u8) Error!u64,
+        stream: *const fn (*anyopaque, []const u8) Error!DeviceAddress,
 
-        beginRenderPass: *const fn (*anyopaque, []const RenderAttachment, ?*RenderAttachment, ?*RenderAttachment) void,
+        beginRenderPass: *const fn (*anyopaque, []const RenderAttachment, ?RenderAttachment, ?RenderAttachment) void,
         bindGraphicsPipeline: *const fn (*anyopaque, GraphicsPipeline, DynamicState) void,
         // takes a single gpu pointer for data (which could be in a buffer or from pushTmp)
         // we don't need to specify an instance buffer or offset, just use a device address
@@ -677,5 +677,60 @@ pub const CommandList = struct {
         swapchain: Swapchain,
     ) void {
         command_list.vtable.present(command_list.ptr, view, swapchain);
+    }
+
+    pub fn beginRenderPass(
+        command_list: CommandList,
+        color_attachments: []const RenderAttachment,
+        depth_attachment: ?RenderAttachment,
+        stencil_attachment: ?RenderAttachment,
+    ) void {
+        command_list.vtable.beginRenderPass(
+            command_list.ptr,
+            color_attachments,
+            depth_attachment,
+            stencil_attachment,
+        );
+    }
+
+    pub fn bindGraphicsPipeline(
+        command_list: CommandList,
+        pipeline: GraphicsPipeline,
+        dynamic_state: DynamicState,
+    ) void {
+        command_list.vtable.bindGraphicsPipeline(command_list.ptr, pipeline, dynamic_state);
+    }
+
+    /// takes data by value
+    pub fn stream(
+        command_list: CommandList,
+        data: anytype,
+    ) Error!DeviceAddress {
+        const T = @TypeOf(data);
+        if (@typeInfo(T) == .pointer) {
+            @compileError("stream copies data by value");
+        }
+        return command_list.vtable.stream(command_list.ptr, std.mem.asBytes(&data));
+    }
+
+    pub fn drawIndexed(
+        command_list: CommandList,
+        root_data: DeviceAddress,
+        index_buffer: DeviceSlice(u32),
+        instance_count: u32,
+    ) void {
+        command_list.vtable.drawIndexed(
+            command_list.ptr,
+            root_data,
+            index_buffer.ptr.addr,
+            @intCast(index_buffer.len),
+            instance_count,
+        );
+    }
+
+    pub fn endRenderPass(
+        command_list: CommandList,
+    ) void {
+        command_list.vtable.endRenderPass(command_list.ptr);
     }
 };
